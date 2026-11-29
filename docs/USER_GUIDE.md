@@ -774,6 +774,13 @@ For `https` remotes you can skip SSH keys and tokens typed at prompts. Open the 
 - **VSCodroid: Sign out of a Git account** removes a GitLab token. GitHub is signed out from the
   Accounts menu, because the editor shares that session with Copilot Chat.
 
+- **VSCodroid: Choose Where Repositories Are Saved** picks the folder every clone goes into: on
+  the phone or tablet's own storage, or on an SD card when one is inserted. The folder is created
+  if needed, and since it is on shared storage, file managers and other apps see the files too.
+  You are asked once at the first start, and again before a clone if no folder is set yet. It
+  needs **All files access** (Android Settings > Apps > VSCodroid), which this build asks for on
+  first launch.
+
 Push, pull, fetch and clone then use the account, from Source Control and from `git` in the
 integrated terminal alike. If Git has no commit name and email yet, signing in offers to set them from
 the account.

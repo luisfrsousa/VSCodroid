@@ -4,5 +4,6 @@
   "command.signInGitHub": "VSCodroid : Se connecter à GitHub",
   "command.signInGitLab": "VSCodroid : Se connecter à GitLab",
   "command.cloneFromGitLab": "VSCodroid : Cloner depuis GitLab",
-  "command.signOut": "VSCodroid : Se déconnecter d'un compte Git"
+  "command.signOut": "VSCodroid : Se déconnecter d'un compte Git",
+  "command.chooseRepoFolder": "VSCodroid : Choisir où enregistrer les dépôts"
 }

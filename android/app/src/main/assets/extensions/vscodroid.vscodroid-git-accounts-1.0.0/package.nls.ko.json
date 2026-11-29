@@ -4,5 +4,6 @@
   "command.signInGitHub": "VSCodroid: GitHub에 로그인",
   "command.signInGitLab": "VSCodroid: GitLab에 로그인",
   "command.cloneFromGitLab": "VSCodroid: GitLab에서 클론",
-  "command.signOut": "VSCodroid: Git 계정에서 로그아웃"
+  "command.signOut": "VSCodroid: Git 계정에서 로그아웃",
+  "command.chooseRepoFolder": "VSCodroid: 리포지토리 저장 위치 선택"
 }

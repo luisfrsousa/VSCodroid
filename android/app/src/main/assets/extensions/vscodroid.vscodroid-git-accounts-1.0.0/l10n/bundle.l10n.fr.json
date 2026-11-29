@@ -20,5 +20,21 @@
   "No Git account is signed in.": "Aucun compte Git n'est connecté.",
   "Account to sign out of": "Compte à déconnecter",
   "GitHub is signed in for the whole editor. Sign out from the Accounts menu at the bottom of the Activity Bar.": "GitHub est connecté pour tout l'éditeur. Déconnectez-vous depuis le menu Comptes, en bas de la barre d'activité.",
-  "Signed out of {0}.": "Déconnecté de {0}."
+  "Signed out of {0}.": "Déconnecté de {0}.",
+  "{0} GB free": "{0} Go libres",
+  "Phone or tablet storage": "Stockage du téléphone ou de la tablette",
+  "SD card ({0})": "Carte SD ({0})",
+  "VSCodroid needs All files access to keep repositories on your storage.": "VSCodroid a besoin de l'accès à tous les fichiers pour garder les dépôts sur votre stockage.",
+  "Turn it on in Android Settings > Apps > VSCodroid > All files access (some devices list it under Special app access), then run this command again.": "Activez-le dans Paramètres Android > Applications > VSCodroid > Accès à tous les fichiers (certains appareils le placent sous Accès spécifiques des applications), puis relancez cette commande.",
+  "Android does not let the app write here": "Android n'autorise pas l'application à écrire ici",
+  "Where should your repositories be saved?": "Où enregistrer vos dépôts ?",
+  "Android does not let the app write to {0}. Pick another storage.": "Android n'autorise pas l'application à écrire dans {0}. Choisissez un autre stockage.",
+  "Folder for your repositories": "Dossier pour vos dépôts",
+  "A folder on {0}. It is created if it does not exist, and other apps can see the files.": "Un dossier sur : {0}. Il est créé s'il n'existe pas, et les autres applications voient les fichiers.",
+  "Type a folder name such as Projects": "Saisissez un nom de dossier comme Projects",
+  "Android keeps the Android folder for apps. Choose another name.": "Android réserve le dossier Android aux applications. Choisissez un autre nom.",
+  "Could not create {0}: {1}": "Impossible de créer {0} : {1}",
+  "New clones will be saved in {0}.": "Les nouveaux clones seront enregistrés dans {0}.",
+  "Choose folder": "Choisir un dossier",
+  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "Où placer les dépôts clonés ? Choisissez un dossier sur le stockage du téléphone ou de la tablette, ou sur une carte SD."
 }

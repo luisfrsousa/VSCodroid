@@ -796,8 +796,31 @@ function activate(context) {
     let warnedThisServer;
     const silencedSharedStorage = () =>
         /** @type {string[]} */ (context.globalState.get(SILENCED_SHARED_STORAGE, []));
+    // This fork can hold All files access, and with it shared storage shows
+    // every file: the warning would then be wrong. The page cannot look at the
+    // filesystem, so the Git Accounts extension, which runs beside the server,
+    // is asked. Missing, or not yet active, it answers nothing and the warning
+    // stands, which is the upstream behaviour.
+    const hasAllFilesAccess = async () => {
+        try {
+            // It activates once startup has finished, which can be after this
+            // runs, so it is given a few seconds to register.
+            for (let attempt = 0; ; attempt++) {
+                const commands = await vscode.commands.getCommands(true);
+                if (commands.includes('vscodroid.gitAccounts.hasAllFilesAccess')) break;
+                if (attempt === 5) return false;
+                await new Promise((resolve) => setTimeout(resolve, 2000));
+            }
+            return (await vscode.commands.executeCommand('vscodroid.gitAccounts.hasAllFilesAccess')) === true;
+        } catch (_) {
+            return false;
+        }
+    };
     const warnSharedStorage = async () => {
-        for (const folder of vscode.workspace.workspaceFolders || []) {
+        const folders = vscode.workspace.workspaceFolders || [];
+        if (!folders.some((folder) => sharedStorageFolder(folder.uri.path))) return;
+        if (await hasAllFilesAccess()) return;
+        for (const folder of folders) {
             const where = sharedStorageFolder(folder.uri.path);
             if (!where || silencedSharedStorage().includes(where.key)) continue;
             const warned = await (warnedThisServer = warnedThisServer || readWarnedThisServer());

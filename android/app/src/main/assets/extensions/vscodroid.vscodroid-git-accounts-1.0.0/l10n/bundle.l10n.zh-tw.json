@@ -20,5 +20,21 @@
   "No Git account is signed in.": "沒有已登入的 Git 帳戶。",
   "Account to sign out of": "要登出的帳戶",
   "GitHub is signed in for the whole editor. Sign out from the Accounts menu at the bottom of the Activity Bar.": "GitHub 已為整個編輯器登入。請從活動列底部的「帳戶」選單登出。",
-  "Signed out of {0}.": "已登出 {0}。"
+  "Signed out of {0}.": "已登出 {0}。",
+  "{0} GB free": "可用 {0} GB",
+  "Phone or tablet storage": "手機或平板儲存空間",
+  "SD card ({0})": "SD 卡 ({0})",
+  "VSCodroid needs All files access to keep repositories on your storage.": "VSCodroid 需要「所有檔案存取權」才能把存放庫保存在你的儲存空間。",
+  "Turn it on in Android Settings > Apps > VSCodroid > All files access (some devices list it under Special app access), then run this command again.": "請在 Android 設定 > 應用程式 > VSCodroid > 所有檔案存取權 中開啟 (部分裝置在「特殊應用程式存取權」下)，然後再次執行此命令。",
+  "Android does not let the app write here": "Android 不允許此應用程式在這裡寫入",
+  "Where should your repositories be saved?": "要把存放庫儲存在哪裡?",
+  "Android does not let the app write to {0}. Pick another storage.": "Android 不允許此應用程式寫入 {0}。請選擇其他儲存空間。",
+  "Folder for your repositories": "存放庫資料夾",
+  "A folder on {0}. It is created if it does not exist, and other apps can see the files.": "{0} 上的資料夾。如果不存在會自動建立，其他應用程式也能看到這些檔案。",
+  "Type a folder name such as Projects": "請輸入資料夾名稱，例如 Projects",
+  "Android keeps the Android folder for apps. Choose another name.": "Android 資料夾保留給應用程式使用。請換一個名稱。",
+  "Could not create {0}: {1}": "無法建立 {0}: {1}",
+  "New clones will be saved in {0}.": "新的複製將儲存在 {0}。",
+  "Choose folder": "選擇資料夾",
+  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "複製的存放庫要放在哪裡? 請在手機或平板儲存空間或 SD 卡上選擇一個資料夾。"
 }

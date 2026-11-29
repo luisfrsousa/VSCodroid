@@ -4,5 +4,6 @@
   "command.signInGitHub": "VSCodroid: GitHub'da oturum aç",
   "command.signInGitLab": "VSCodroid: GitLab'de oturum aç",
   "command.cloneFromGitLab": "VSCodroid: GitLab'den klonla",
-  "command.signOut": "VSCodroid: Bir Git hesabından çıkış yap"
+  "command.signOut": "VSCodroid: Bir Git hesabından çıkış yap",
+  "command.chooseRepoFolder": "VSCodroid: Depoların kaydedileceği yeri seç"
 }

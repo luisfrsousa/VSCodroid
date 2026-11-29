@@ -20,5 +20,21 @@
   "No Git account is signed in.": "サインインしている Git アカウントはありません。",
   "Account to sign out of": "サインアウトするアカウント",
   "GitHub is signed in for the whole editor. Sign out from the Accounts menu at the bottom of the Activity Bar.": "GitHub はエディター全体でサインインしています。アクティビティ バー下部のアカウント メニューからサインアウトしてください。",
-  "Signed out of {0}.": "{0} からサインアウトしました。"
+  "Signed out of {0}.": "{0} からサインアウトしました。",
+  "{0} GB free": "空き {0} GB",
+  "Phone or tablet storage": "スマートフォンまたはタブレットのストレージ",
+  "SD card ({0})": "SD カード ({0})",
+  "VSCodroid needs All files access to keep repositories on your storage.": "リポジトリをストレージに保存するには、VSCodroid にすべてのファイルへのアクセスが必要です。",
+  "Turn it on in Android Settings > Apps > VSCodroid > All files access (some devices list it under Special app access), then run this command again.": "Android の設定 > アプリ > VSCodroid > すべてのファイルへのアクセス でオンにしてから (端末によっては特別なアプリアクセスにあります)、このコマンドをもう一度実行してください。",
+  "Android does not let the app write here": "Android はこのアプリによる書き込みを許可していません",
+  "Where should your repositories be saved?": "リポジトリをどこに保存しますか?",
+  "Android does not let the app write to {0}. Pick another storage.": "Android はこのアプリによる {0} への書き込みを許可していません。別のストレージを選んでください。",
+  "Folder for your repositories": "リポジトリ用フォルダー",
+  "A folder on {0}. It is created if it does not exist, and other apps can see the files.": "{0} 上のフォルダーです。存在しない場合は作成され、ほかのアプリからもファイルが見えます。",
+  "Type a folder name such as Projects": "Projects のようなフォルダー名を入力してください",
+  "Android keeps the Android folder for apps. Choose another name.": "Android フォルダーはアプリ用に予約されています。別の名前を選んでください。",
+  "Could not create {0}: {1}": "{0} を作成できませんでした: {1}",
+  "New clones will be saved in {0}.": "新しいクローンは {0} に保存されます。",
+  "Choose folder": "フォルダーを選択",
+  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "クローンしたリポジトリをどこに置きますか? スマートフォンやタブレットのストレージ、または SD カード上のフォルダーを選んでください。"
 }

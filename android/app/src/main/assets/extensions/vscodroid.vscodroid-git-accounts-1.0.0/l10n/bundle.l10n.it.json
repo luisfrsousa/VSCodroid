@@ -20,5 +20,21 @@
   "No Git account is signed in.": "Nessun account Git ha eseguito l'accesso.",
   "Account to sign out of": "Account da cui uscire",
   "GitHub is signed in for the whole editor. Sign out from the Accounts menu at the bottom of the Activity Bar.": "GitHub ha l'accesso per tutto l'editor. Esci dal menu Account in fondo alla barra delle attività.",
-  "Signed out of {0}.": "Uscito da {0}."
+  "Signed out of {0}.": "Uscito da {0}.",
+  "{0} GB free": "{0} GB liberi",
+  "Phone or tablet storage": "Memoria del telefono o tablet",
+  "SD card ({0})": "Scheda SD ({0})",
+  "VSCodroid needs All files access to keep repositories on your storage.": "VSCodroid ha bisogno dell'accesso a tutti i file per tenere i repository nella tua memoria.",
+  "Turn it on in Android Settings > Apps > VSCodroid > All files access (some devices list it under Special app access), then run this command again.": "Attivalo in Impostazioni di Android > App > VSCodroid > Accesso a tutti i file (alcuni dispositivi lo mostrano in Accesso speciale app), poi esegui di nuovo questo comando.",
+  "Android does not let the app write here": "Android non consente all'app di scrivere qui",
+  "Where should your repositories be saved?": "Dove vuoi salvare i tuoi repository?",
+  "Android does not let the app write to {0}. Pick another storage.": "Android non consente all'app di scrivere in {0}. Scegli un'altra memoria.",
+  "Folder for your repositories": "Cartella per i tuoi repository",
+  "A folder on {0}. It is created if it does not exist, and other apps can see the files.": "Una cartella su: {0}. Viene creata se non esiste, e le altre app possono vedere i file.",
+  "Type a folder name such as Projects": "Scrivi il nome di una cartella come Projects",
+  "Android keeps the Android folder for apps. Choose another name.": "Android riserva la cartella Android alle app. Scegli un altro nome.",
+  "Could not create {0}: {1}": "Impossibile creare {0}: {1}",
+  "New clones will be saved in {0}.": "I nuovi cloni verranno salvati in {0}.",
+  "Choose folder": "Scegli cartella",
+  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "Dove vuoi mettere i repository clonati? Scegli una cartella nella memoria del telefono o tablet, o su una scheda SD."
 }

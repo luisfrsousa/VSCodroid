@@ -35,6 +35,10 @@
       {
         "command": "vscodroid.gitAccounts.signOut",
         "title": "%command.signOut%"
+      },
+      {
+        "command": "vscodroid.gitAccounts.chooseRepoFolder",
+        "title": "%command.chooseRepoFolder%"
       }
     ]
   }

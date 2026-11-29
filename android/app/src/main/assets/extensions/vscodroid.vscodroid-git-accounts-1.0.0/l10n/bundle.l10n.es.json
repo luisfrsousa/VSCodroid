@@ -20,5 +20,21 @@
   "No Git account is signed in.": "No hay ninguna cuenta de Git con sesión iniciada.",
   "Account to sign out of": "Cuenta de la que cerrar sesión",
   "GitHub is signed in for the whole editor. Sign out from the Accounts menu at the bottom of the Activity Bar.": "GitHub tiene la sesión iniciada para todo el editor. Cierra la sesión desde el menú Cuentas, al final de la barra de actividades.",
-  "Signed out of {0}.": "Sesión cerrada en {0}."
+  "Signed out of {0}.": "Sesión cerrada en {0}.",
+  "{0} GB free": "{0} GB libres",
+  "Phone or tablet storage": "Almacenamiento del teléfono o tableta",
+  "SD card ({0})": "Tarjeta SD ({0})",
+  "VSCodroid needs All files access to keep repositories on your storage.": "VSCodroid necesita acceso a todos los archivos para guardar repositorios en tu almacenamiento.",
+  "Turn it on in Android Settings > Apps > VSCodroid > All files access (some devices list it under Special app access), then run this command again.": "Actívalo en Ajustes de Android > Aplicaciones > VSCodroid > Acceso a todos los archivos (algunos dispositivos lo muestran en Acceso especial de aplicaciones) y vuelve a ejecutar este comando.",
+  "Android does not let the app write here": "Android no permite que la aplicación escriba aquí",
+  "Where should your repositories be saved?": "¿Dónde quieres guardar tus repositorios?",
+  "Android does not let the app write to {0}. Pick another storage.": "Android no permite que la aplicación escriba en {0}. Elige otro almacenamiento.",
+  "Folder for your repositories": "Carpeta para tus repositorios",
+  "A folder on {0}. It is created if it does not exist, and other apps can see the files.": "Una carpeta en: {0}. Se crea si no existe, y otras aplicaciones pueden ver los archivos.",
+  "Type a folder name such as Projects": "Escribe un nombre de carpeta como Projects",
+  "Android keeps the Android folder for apps. Choose another name.": "Android reserva la carpeta Android para las aplicaciones. Elige otro nombre.",
+  "Could not create {0}: {1}": "No se pudo crear {0}: {1}",
+  "New clones will be saved in {0}.": "Los nuevos clones se guardarán en {0}.",
+  "Choose folder": "Elegir carpeta",
+  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "¿Dónde quieres guardar los repositorios clonados? Elige una carpeta en el almacenamiento del teléfono o tableta, o en una tarjeta SD."
 }

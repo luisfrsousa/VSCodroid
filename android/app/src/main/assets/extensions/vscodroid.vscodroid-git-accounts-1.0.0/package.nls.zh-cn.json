@@ -4,5 +4,6 @@
   "command.signInGitHub": "VSCodroid: 登录 GitHub",
   "command.signInGitLab": "VSCodroid: 登录 GitLab",
   "command.cloneFromGitLab": "VSCodroid: 从 GitLab 克隆",
-  "command.signOut": "VSCodroid: 退出 Git 账户"
+  "command.signOut": "VSCodroid: 退出 Git 账户",
+  "command.chooseRepoFolder": "VSCodroid: 选择仓库的保存位置"
 }

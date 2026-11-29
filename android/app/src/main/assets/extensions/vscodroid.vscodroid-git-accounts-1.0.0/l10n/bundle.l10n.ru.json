@@ -20,5 +20,21 @@
   "No Git account is signed in.": "Вход ни в одну учётную запись Git не выполнен.",
   "Account to sign out of": "Учётная запись для выхода",
   "GitHub is signed in for the whole editor. Sign out from the Accounts menu at the bottom of the Activity Bar.": "Вход в GitHub выполнен для всего редактора. Выйдите через меню «Учётные записи» внизу панели действий.",
-  "Signed out of {0}.": "Выполнен выход из {0}."
+  "Signed out of {0}.": "Выполнен выход из {0}.",
+  "{0} GB free": "Свободно {0} ГБ",
+  "Phone or tablet storage": "Память телефона или планшета",
+  "SD card ({0})": "SD-карта ({0})",
+  "VSCodroid needs All files access to keep repositories on your storage.": "VSCodroid нужен доступ ко всем файлам, чтобы хранить репозитории в вашей памяти.",
+  "Turn it on in Android Settings > Apps > VSCodroid > All files access (some devices list it under Special app access), then run this command again.": "Включите его в Настройках Android > Приложения > VSCodroid > Доступ ко всем файлам (на некоторых устройствах это раздел «Специальный доступ»), затем снова выполните эту команду.",
+  "Android does not let the app write here": "Android не разрешает приложению запись сюда",
+  "Where should your repositories be saved?": "Где сохранять ваши репозитории?",
+  "Android does not let the app write to {0}. Pick another storage.": "Android не разрешает приложению запись в {0}. Выберите другое хранилище.",
+  "Folder for your repositories": "Папка для ваших репозиториев",
+  "A folder on {0}. It is created if it does not exist, and other apps can see the files.": "Папка в хранилище: {0}. Она будет создана, если её нет, и другие приложения смогут видеть файлы.",
+  "Type a folder name such as Projects": "Введите имя папки, например Projects",
+  "Android keeps the Android folder for apps. Choose another name.": "Android резервирует папку Android для приложений. Выберите другое имя.",
+  "Could not create {0}: {1}": "Не удалось создать {0}: {1}",
+  "New clones will be saved in {0}.": "Новые клоны будут сохраняться в {0}.",
+  "Choose folder": "Выбрать папку",
+  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "Куда сохранять клонированные репозитории? Выберите папку в памяти телефона или планшета либо на SD-карте."
 }

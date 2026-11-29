@@ -1,5 +1,7 @@
 const vscode = require('vscode');
 const { execFile } = require('child_process');
+const fs = require('fs');
+const path = require('path');
 
 /**
  * Git accounts for GitHub and GitLab, without a terminal.
@@ -32,6 +34,14 @@ const GITLAB_HOSTS_KEY = 'gitlabHosts';
 const GITLAB_TOKEN_USER = 'oauth2';
 /** How long a call to a host's API may take before it counts as failed. */
 const API_TIMEOUT_MS = 20000;
+
+/** The device's own shared storage, as Android mounts it for the first user. */
+const INTERNAL_STORAGE = '/storage/emulated/0';
+/** An SD card or USB drive is mounted at /storage/<volume id>, an id like 1A2B-3C4D. */
+const REMOVABLE_VOLUME = /^[0-9A-F]{4}-[0-9A-F]{4}$/i;
+const DEFAULT_REPO_FOLDER = 'Projects';
+/** globalState key: the repository folder question was asked once at startup. */
+const ASKED_REPO_FOLDER_KEY = 'askedRepoFolder';
 
 let context;
 
@@ -141,6 +151,170 @@ async function offerIdentity(name, email) {
     await runGit(api, ['config', '--global', 'user.email', email]);
 }
 
+// -- where repositories go ------------------------------------------------
+
+function canWrite(dir) {
+    try {
+        fs.accessSync(dir, fs.constants.R_OK | fs.constants.W_OK);
+        fs.readdirSync(dir);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Whether the app holds All files access, which this fork asks for so that a
+ * repository can live on shared storage as ordinary files. Without it, the
+ * device's storage lists folders but hides what other apps saved, and writing
+ * there fails.
+ */
+function hasAllFilesAccess() {
+    return canWrite(INTERNAL_STORAGE);
+}
+
+function freeSpace(dir) {
+    try {
+        const stats = fs.statfsSync(dir);
+        const gb = (stats.bavail * stats.bsize) / 1e9;
+        return vscode.l10n.t('{0} GB free', gb.toFixed(gb < 10 ? 1 : 0));
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * The storage volumes a repository can go on: the device's own storage, then
+ * every SD card or USB drive mounted under /storage. A removable volume the app
+ * cannot write to is still listed, marked, so a missing card and a refused one
+ * do not look the same.
+ */
+function storageVolumes() {
+    const volumes = [{
+        label: vscode.l10n.t('Phone or tablet storage'),
+        dir: INTERNAL_STORAGE,
+        writable: canWrite(INTERNAL_STORAGE),
+    }];
+    let names = [];
+    try {
+        names = fs.readdirSync('/storage');
+    } catch {
+        // No listing of /storage on this device: only the device's storage is offered.
+    }
+    for (const name of names.filter((n) => REMOVABLE_VOLUME.test(n)).sort()) {
+        const dir = `/storage/${name}`;
+        volumes.push({ label: vscode.l10n.t('SD card ({0})', name), dir, writable: canWrite(dir) });
+    }
+    return volumes;
+}
+
+function repoFolder() {
+    return vscode.workspace.getConfiguration('git').get('defaultCloneDirectory') || '';
+}
+
+async function explainAllFilesAccess() {
+    await vscode.window.showWarningMessage(
+        vscode.l10n.t('VSCodroid needs All files access to keep repositories on your storage.'),
+        {
+            modal: true,
+            detail: vscode.l10n.t('Turn it on in Android Settings > Apps > VSCodroid > All files access (some devices list it under Special app access), then run this command again.'),
+        },
+    );
+}
+
+/**
+ * Lets the user pick the folder every clone goes into: a volume, then a folder
+ * on it, created when missing. It becomes `git.defaultCloneDirectory`, which
+ * Git: Clone, the GitHub clone list and Clone from GitLab all start in, and is
+ * marked safe for git, because files on shared storage are owned by the media
+ * provider rather than by the app and git refuses such a repository as
+ * "dubious ownership" otherwise.
+ */
+async function chooseRepoFolder() {
+    if (!hasAllFilesAccess()) {
+        await explainAllFilesAccess();
+        return undefined;
+    }
+    const current = repoFolder();
+    const volumes = storageVolumes();
+    let volume = volumes[0];
+    if (volumes.length > 1) {
+        const picked = await vscode.window.showQuickPick(
+            volumes.map((v) => ({
+                label: v.label,
+                description: v.writable ? freeSpace(v.dir) : vscode.l10n.t('Android does not let the app write here'),
+                detail: v.dir,
+                volume: v,
+            })),
+            { placeHolder: vscode.l10n.t('Where should your repositories be saved?') },
+        );
+        if (!picked) return undefined;
+        volume = picked.volume;
+    }
+    if (!volume.writable) {
+        vscode.window.showErrorMessage(vscode.l10n.t('Android does not let the app write to {0}. Pick another storage.', volume.dir));
+        return undefined;
+    }
+    const suggested = current.startsWith(`${volume.dir}/`) ? current.slice(volume.dir.length + 1) : DEFAULT_REPO_FOLDER;
+    const relative = await vscode.window.showInputBox({
+        title: vscode.l10n.t('Folder for your repositories'),
+        prompt: vscode.l10n.t('A folder on {0}. It is created if it does not exist, and other apps can see the files.', volume.label),
+        value: suggested,
+        ignoreFocusOut: true,
+        validateInput: (text) => {
+            const clean = text.trim().replace(/^\/+|\/+$/g, '');
+            if (!clean || clean.split('/').includes('..')) return vscode.l10n.t('Type a folder name such as Projects');
+            if (/^Android(\/|$)/i.test(clean)) return vscode.l10n.t('Android keeps the Android folder for apps. Choose another name.');
+            return null;
+        },
+    });
+    if (relative === undefined) return undefined;
+    const dir = path.join(volume.dir, relative.trim().replace(/^\/+|\/+$/g, ''));
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+    } catch (error) {
+        vscode.window.showErrorMessage(vscode.l10n.t('Could not create {0}: {1}', dir, String(error.message || error)));
+        return undefined;
+    }
+    await vscode.workspace.getConfiguration('git').update('defaultCloneDirectory', dir, vscode.ConfigurationTarget.Global);
+    const api = await getGitApi();
+    if (api) {
+        const safe = `${dir}/*`;
+        const existing = (await runGit(api, ['config', '--global', '--get-all', 'safe.directory'])) || '';
+        if (!existing.split('\n').includes(safe)) {
+            await runGit(api, ['config', '--global', '--add', 'safe.directory', safe]);
+        }
+    }
+    vscode.window.showInformationMessage(vscode.l10n.t('New clones will be saved in {0}.', dir));
+    return dir;
+}
+
+/**
+ * The folder a clone should go into, asking for one first when none is set
+ * and the app can write to shared storage. Undefined leaves the git extension
+ * to ask, as it always has.
+ */
+async function ensureRepoFolder() {
+    if (repoFolder() || !hasAllFilesAccess()) return repoFolder() || undefined;
+    return chooseRepoFolder();
+}
+
+/**
+ * Asks once, at the first start with All files access and no clone folder,
+ * so a phone user's first clone does not land in the app's private storage
+ * where no file manager can reach it.
+ */
+async function askRepoFolderOnce() {
+    if (context.globalState.get(ASKED_REPO_FOLDER_KEY) || repoFolder() || !hasAllFilesAccess()) return;
+    await context.globalState.update(ASKED_REPO_FOLDER_KEY, true);
+    const choose = vscode.l10n.t('Choose folder');
+    const answer = await vscode.window.showInformationMessage(
+        vscode.l10n.t('Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.'),
+        choose,
+    );
+    if (answer === choose) await chooseRepoFolder();
+}
+
 // -- credentials provider ---------------------------------------------------
 
 /**
@@ -190,6 +364,7 @@ async function signInGitHub() {
     } catch {
         // The identity is an offer, not part of signing in.
     }
+    await ensureRepoFolder();
 }
 
 async function signInGitLab() {
@@ -243,6 +418,7 @@ async function signInGitLab() {
         vscode.l10n.t('Signed in to {0} as {1}. Push, pull and clone over HTTPS now use this account.', host, user.username),
     );
     await offerIdentity(user.name || user.username, user.commit_email || user.public_email || user.email);
+    await ensureRepoFolder();
 }
 
 async function pickGitlabHost() {
@@ -278,7 +454,8 @@ async function cloneFromGitLab() {
         { placeHolder: vscode.l10n.t('Project to clone'), matchOnDescription: true },
     );
     if (!picked) return;
-    await vscode.commands.executeCommand('git.clone', picked.url);
+    const folder = await ensureRepoFolder();
+    await vscode.commands.executeCommand('git.clone', picked.url, folder);
 }
 
 async function signOut() {
@@ -311,11 +488,16 @@ async function activate(extensionContext) {
         vscode.commands.registerCommand('vscodroid.gitAccounts.signInGitLab', signInGitLab),
         vscode.commands.registerCommand('vscodroid.gitAccounts.cloneFromGitLab', cloneFromGitLab),
         vscode.commands.registerCommand('vscodroid.gitAccounts.signOut', signOut),
+        vscode.commands.registerCommand('vscodroid.gitAccounts.chooseRepoFolder', chooseRepoFolder),
+        // Asked by the SAF bridge, which runs in the page and cannot look at the
+        // filesystem, before it warns that shared storage hides files.
+        vscode.commands.registerCommand('vscodroid.gitAccounts.hasAllFilesAccess', hasAllFilesAccess),
     );
+    askRepoFolderOnce().catch(() => undefined);
     const api = await getGitApi().catch(() => undefined);
     if (api) context.subscriptions.push(api.registerCredentialsProvider(credentialsProvider));
 }
 
 function deactivate() {}
 
-module.exports = { activate, deactivate, normaliseHost, credentialsProvider };
+module.exports = { activate, deactivate, normaliseHost, credentialsProvider, storageVolumes };
