@@ -2,10 +2,12 @@ package com.vscodroid.storage
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
-import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeFalse
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.io.File
+import java.nio.file.Files
 import java.security.MessageDigest
 
 class SafRecordSafetyTest : SafInitialSyncTestBase() {
@@ -32,6 +34,33 @@ class SafRecordSafetyTest : SafInitialSyncTestBase() {
         assertTrue(created.isEmpty(), "the device deletion was undone after a delivered upload")
     }
 
+    /**
+     * A record that could not be read says nothing about the folder, so the open writes nothing in its place.
+     * Read as empty, it was replaced: every document the device no longer listed got a row without a digest,
+     * and its copy stayed in the app for good, neither removed nor sent.
+     */
+    @Test
+    fun `an open that cannot read the record leaves it to the next open, which finishes the deletion`() {
+        deviceTree(mapOf("root" to listOf(Child("keep.txt", contents = "k"), Child("gone.txt", contents = "deleted on the device"))))
+        sync()
+        val before = record.readText()
+        deviceTree(mapOf("root" to listOf(Child("keep.txt", contents = "k"))))
+        assertTrue(record.setReadable(false, false))
+        try {
+            assumeFalse(Files.isReadable(record.toPath()), "This account bypasses file read permissions")
+            sync()
+        } finally {
+            record.setReadable(true, true)
+        }
+        assertEquals(before, record.readText(), "the open replaced a record it could not read")
+        assertEquals(emptyList<Int>(), didNotReach, "the open told of files on the word of a record it could not read")
+
+        sync()
+
+        assertFalse(mirrorFile("gone.txt").exists(), "the copy of a document deleted on the device stayed in the app")
+        assertTrue(created.isEmpty(), "a document deleted on the device was put back")
+    }
+
     @Test
     fun `a failed record replacement leaves the existing record unchanged`() {
         val parent = File(filesDir, "records").apply { mkdirs() }
@@ -45,7 +74,7 @@ class SafRecordSafetyTest : SafInitialSyncTestBase() {
         ).apply { isAccessible = true }
         assertTrue(parent.setWritable(false, false))
         try {
-            assertFalse(parent.canWrite(), "the fixture still permits replacing directory entries")
+            assumeFalse(parent.canWrite(), "This account bypasses directory write permissions")
             method.invoke(engine, record, listOf("new.txt\t2\t3"))
 
             assertEquals(before, record.readText(), "failed replacement fell back to truncating the live record")
@@ -61,7 +90,7 @@ class SafRecordSafetyTest : SafInitialSyncTestBase() {
         val closed = mirrorFile("closed").apply { mkdirs() }
         assertTrue(closed.setReadable(false, false))
         try {
-            assertNull(closed.listFiles(), "the fixture directory is still readable")
+            assumeTrue(closed.listFiles() == null, "This account bypasses directory read permissions")
 
             assertFalse(SafSyncEngine(context).holdsOnlyVouchedCopies(mirror))
         } finally {

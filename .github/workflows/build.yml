@@ -47,7 +47,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: "17"
           distribution: "temurin"
@@ -117,7 +117,7 @@ jobs:
             toolchains/build/npm/
             toolchains/extensions/
             toolchains/musl/
-          key: downloads-${{ hashFiles('VSCODE_VERSION', 'VSCODE_COMMIT', 'patches/**', 'branding/**', 'scripts/build-vscode-oss.sh', 'scripts/patch-js-debug-env.py', 'scripts/patch-language-detection.py', 'scripts/test-language-detection.py', '.github/workflows/build-vscode-oss.yml', '.github/workflows/codeoss-build.yml', 'scripts/fetch-vscode-oss.sh', 'scripts/verify-server-tree.py', 'scripts/lib/termux-packages.sh', 'scripts/download-termux-tools.sh', 'scripts/download-node.sh', 'scripts/patch-default-shell.py', 'scripts/download-npm.sh', 'scripts/download-python.sh', 'scripts/download-extensions.sh', 'scripts/download-musl-loader.sh', 'scripts/verify-termux-index.sh', 'scripts/termux-repo-key.asc', 'scripts/alpine-devel-616ae350.rsa.pub', 'scripts/verify-android-elf.py', 'scripts/patch-python-platform.py', 'scripts/check-extension.py') }}
+          key: downloads-${{ hashFiles('VSCODE_VERSION', 'VSCODE_COMMIT', 'patches/**', 'branding/**', 'scripts/build-vscode-oss.sh', 'scripts/patch-js-debug-env.py', 'scripts/patch-language-detection.py', 'scripts/test-language-detection.py', '.github/workflows/build-vscode-oss.yml', '.github/workflows/codeoss-build.yml', 'scripts/fetch-vscode-oss.sh', 'scripts/verify-server-tree.py', 'scripts/lib/termux-packages.sh', 'scripts/download-termux-tools.sh', 'scripts/download-node.sh', 'scripts/patch-default-shell.py', 'scripts/patch-ssh-program.py', 'scripts/download-npm.sh', 'scripts/download-python.sh', 'scripts/download-extensions.sh', 'scripts/download-musl-loader.sh', 'scripts/verify-termux-index.sh', 'scripts/termux-repo-key.asc', 'scripts/alpine-devel-616ae350.rsa.pub', 'scripts/verify-android-elf.py', 'scripts/patch-python-platform.py', 'scripts/check-extension.py') }}
           restore-keys: |
             downloads-
 
@@ -132,8 +132,10 @@ jobs:
       # what refuses one older than patches/ or branding/.
       #
       # Which makes "every" a rule rather than a description: a script that edits
-      # the packaged tree belongs here the day it is written. patch-js-debug-env.py
-      # landed without it, and nothing else could have caught that. The patch
+      # the packaged tree belongs here the day it is written, and so does a file
+      # a download script copies into it (licenses/, which check-build-steps.py
+      # holds here). patch-js-debug-env.py landed without it, and nothing else
+      # could have caught that. The patch
       # fingerprints cover patches/*.patch and nothing else, and
       # verify-server-tree.py counts occurrences of one string that script writes,
       # which a tarball built before its latest edit carries just the same.
@@ -148,7 +150,7 @@ jobs:
             android/app/src/main/assets/nls/
             android/app/src/main/jniLibs/arm64-v8a/
             server/vscode-reh/
-          key: assets-${{ env.NDK_VERSION }}-${{ hashFiles('VSCODE_VERSION', 'VSCODE_COMMIT', 'VSCODE_LOC_COMMIT', 'patches/**', 'branding/**', 'scripts/build-vscode-oss.sh', 'scripts/patch-js-debug-env.py', 'scripts/patch-language-detection.py', 'scripts/test-language-detection.py', '.github/workflows/build-vscode-oss.yml', '.github/workflows/codeoss-build.yml', 'scripts/fetch-vscode-oss.sh', 'scripts/package-assets.sh', 'scripts/build-nls-bundles.py', 'scripts/verify-server-tree.py', 'scripts/check-patch-fingerprints.py', 'scripts/check-editcontext-sync.py', 'scripts/lib/termux-packages.sh', 'scripts/download-termux-tools.sh', 'scripts/download-node.sh', 'scripts/patch-default-shell.py', 'scripts/download-npm.sh', 'scripts/download-python.sh', 'scripts/patch-venv-home.py', 'scripts/download-extensions.sh', 'scripts/download-musl-loader.sh', 'scripts/build-native-addons.sh', 'scripts/build-glibc-shim.sh', 'scripts/glibc-shim.c', 'scripts/gen-glibc-forwarders.py', 'scripts/build-termux-exec.sh', 'scripts/termux-exec.patch', 'scripts/build-exec-trampoline.sh', 'scripts/exec-trampoline.c', 'scripts/build-claude-shim.sh', 'scripts/seccomp-shim.c', 'scripts/claude-launch.c', 'android/app/src/main/assets/extensions/**', 'scripts/verify-termux-index.sh', 'scripts/termux-repo-key.asc', 'scripts/alpine-devel-616ae350.rsa.pub', 'scripts/verify-android-elf.py', 'scripts/patch-python-platform.py', 'scripts/check-extension.py') }}
+          key: assets-${{ env.NDK_VERSION }}-${{ hashFiles('VSCODE_VERSION', 'VSCODE_COMMIT', 'VSCODE_LOC_COMMIT', 'patches/**', 'branding/**', 'scripts/build-vscode-oss.sh', 'scripts/patch-js-debug-env.py', 'scripts/patch-language-detection.py', 'scripts/test-language-detection.py', '.github/workflows/build-vscode-oss.yml', '.github/workflows/codeoss-build.yml', 'scripts/fetch-vscode-oss.sh', 'scripts/package-assets.sh', 'scripts/build-nls-bundles.py', 'scripts/verify-nls-parity.py', 'scripts/verify-server-tree.py', 'scripts/check-patch-fingerprints.py', 'scripts/check-editcontext-sync.py', 'scripts/check-editcontext-ime.js', 'scripts/lib/termux-packages.sh', 'scripts/download-termux-tools.sh', 'scripts/download-node.sh', 'scripts/patch-default-shell.py', 'scripts/patch-ssh-program.py', 'scripts/download-npm.sh', 'scripts/download-python.sh', 'scripts/patch-venv-home.py', 'scripts/download-extensions.sh', 'scripts/download-musl-loader.sh', 'scripts/build-native-addons.sh', 'scripts/cond-clockwait.c', 'scripts/build-glibc-shim.sh', 'scripts/glibc-shim.c', 'scripts/gen-glibc-forwarders.py', 'scripts/build-termux-exec.sh', 'scripts/termux-exec.patch', 'scripts/build-exec-trampoline.sh', 'scripts/exec-trampoline.c', 'scripts/build-claude-shim.sh', 'scripts/seccomp-shim.c', 'scripts/claude-launch.c', 'android/app/src/main/assets/extensions/**', 'licenses/**', 'scripts/verify-termux-index.sh', 'scripts/termux-repo-key.asc', 'scripts/alpine-devel-616ae350.rsa.pub', 'scripts/verify-android-elf.py', 'scripts/patch-python-platform.py', 'scripts/check-extension.py') }}
           # The fallback is what let a removed extension come back: it restores
           # any earlier tree, and the run then saves that tree forward under its
           # own key. It stays, because a partial hit still saves most of a build
@@ -335,6 +337,16 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
         run: bash scripts/build-claude-shim.sh
+
+      # What the device-folder engine runs to move a kept copy to a free name
+      # without replacing a file made there meanwhile. Not skipped on a cache
+      # hit, for the reason the self-exe library is not: it compiles in a moment,
+      # and a jniLibs directory restored from before this step existed has no
+      # copy of it.
+      - name: Build the move helper
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: bash scripts/build-move-noreplace.sh
       # Two `ls ... || true` lines stood here under this name, which is a
       # listing rather than a check: nothing it could print would fail the job,
       # an entirely empty assets tree included. That tree is gitignored build
@@ -392,6 +404,16 @@ jobs:
             exit 1
           fi
           echo "server-main.js present; libnode.so $libnode_size bytes"
+          # OpenSSL's legacy provider, which the app names through OPENSSL_MODULES. An
+          # absent file is a quiet failure: the variable names an empty directory and
+          # Python's cryptography warns at every import that the provider failed to
+          # load, with the build green. download-termux-tools.sh places it, and its
+          # own step fails first, but a cache restore skips that script.
+          legacy=android/app/src/main/assets/usr/lib/ossl-modules/legacy.so
+          if [ ! -s "$legacy" ]; then
+            echo "::error::$legacy is missing or empty; OPENSSL_MODULES would name a directory with no provider."
+            exit 1
+          fi
 
       # Reads the packaged jniLibs, so it belongs here rather than with the
       # source-only checks: the directory is empty until the download scripts
@@ -421,6 +443,13 @@ jobs:
         working-directory: android
         run: ./gradlew assembleDebug
 
+      # First-run setup opens an asset entry to learn that it is a file and
+      # lists an entry only when it does not open or opens empty, so no asset
+      # path may be both a file and a folder. Asked of the archive, on every
+      # pull request.
+      - name: Refuse an asset path that is both a file and a folder
+        run: python3 scripts/check-asset-table.py android/app/build/outputs/apk/debug/app-debug.apk
+
       - name: Upload debug APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -430,6 +459,7 @@ jobs:
 
   test:
     name: Unit Tests
+    needs: codeoss
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
@@ -446,7 +476,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: "17"
           distribution: "temurin"
@@ -489,21 +519,22 @@ jobs:
           restore-keys: |
             gradle-home-${{ runner.os }}-${{ runner.arch }}-
 
-      # Unit tests only need compiled Kotlin, not the full assets.
-      # Create minimal directory structure so Gradle does not fail.
+      # The server below is real; only the native library and base usr are stubs.
+      # Large pack payloads stay release-only; four named pack cases may skip here.
       - name: Create minimal asset stubs
         run: |
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          mkdir -p android/app/src/main/assets/vscode-reh/out
           mkdir -p android/app/src/main/assets/usr
           mkdir -p android/app/src/main/assets/extensions
           printf '\x7fELF' > android/app/src/main/jniLibs/arm64-v8a/libnode.so
           dd if=/dev/zero bs=1 count=60 >> android/app/src/main/jniLibs/arm64-v8a/libnode.so 2>/dev/null
 
-      - name: Run unit tests
-        working-directory: android
-        run: ./gradlew testDebugUnitTest
-
+      # Placed before the server is fetched, on purpose. This task packages, and
+      # the packaging gates arm themselves on a real tree: verifyBundledBinaries
+      # runs once jniLibs holds one real binary, which the fetched ripgrep is, and
+      # then refuses the placeholder libnode.so beside it. On the stub tree the
+      # gates skip, as they always have for this job.
+      #
       # Compiles the instrumented tests without running them, which is the only
       # thing CI can do for them and is better than the nothing that was here.
       #
@@ -544,4 +575,27 @@ jobs:
       # reached neither of this workflow's triggers.
       - name: Compile the instrumented tests
         working-directory: android
-        run: ./gradlew assembleDebugAndroidTest
+        run: ./gradlew assembleDebugAndroidTest -Pvscodroid.stubAssets=true
+
+      - name: Download the server for unit tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vscode-reh-web-linux-arm64-${{ needs.codeoss.outputs.version }}
+          path: ${{ runner.temp }}/codeoss
+
+      - name: Fetch the server for unit tests
+        env:
+          VSCODE_OSS_URL: file://${{ runner.temp }}/codeoss/vscode-reh-web-linux-arm64-${{ needs.codeoss.outputs.version }}.tar.gz
+          VSCODE_OSS_SHA256: ${{ needs.codeoss.outputs.sha256 }}
+        run: bash scripts/fetch-vscode-oss.sh
+
+      - name: Copy the server for unit tests
+        run: bash scripts/package-assets.sh
+
+      - name: Run unit tests
+        working-directory: android
+        # The fetched bundle is not a compiled Kotlin input; run its contracts anew.
+        run: ./gradlew testDebugUnitTest --rerun
+
+      - name: Check unit test skips
+        run: python3 scripts/check-unit-test-skips.py android/app/build/test-results/testDebugUnitTest --allow-pack-skips

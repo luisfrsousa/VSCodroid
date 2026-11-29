@@ -288,12 +288,13 @@ M6 (Release)   → Play Store release
 4. **Pre-bundled extensions** (`FirstRunSetup.extractBundledExtensions`)
    - [x] 4 marketplace extensions bundled offline in `assets/extensions/`:
      - ESLint, Prettier, Python, Tailwind CSS
-   - [x] 5 custom VSCodroid extensions:
-     - `vscodroid.vscodroid-welcome-1.9.3`, welcome tab with quick actions
-     - `vscodroid.vscodroid-saf-bridge-1.12.4`, SAF storage integration
-     - `vscodroid.vscodroid-process-monitor-1.4.0`, phantom process monitoring
-     - `vscodroid.vscodroid-serve-network-1.3.0`, serve a dev server on the LAN
+   - [x] 6 custom VSCodroid extensions:
+     - `vscodroid.vscodroid-welcome-1.9.6`, welcome tab with quick actions
+     - `vscodroid.vscodroid-saf-bridge-1.12.8`, SAF storage integration
+     - `vscodroid.vscodroid-process-monitor-1.4.8`, phantom process monitoring
+     - `vscodroid.vscodroid-serve-network-1.3.2`, serve a dev server on the LAN
      - `vscodroid.vscodroid-editor-menus-1.0.0`, Select All in the editor context menu, declared without code so Ctrl+A never waits on an extension host
+     - `vscodroid.vscodroid-git-accounts-1.0.0`, GitHub and GitLab sign-in for git, and where repositories are saved (this fork)
    - [x] `extensions.json` manifest auto-generated on first run
 
 5. **First-run experience** (`SplashActivity.kt`, `FirstRunSetup.kt`)
@@ -361,7 +362,7 @@ M6 (Release)   → Play Store release
    - [x] `StorageManager.clearCaches()`: clear temporary files
    - [x] `StorageManager.getAvailableStorage()`: check available space
    - [x] `StorageManager.isStorageLow()`: low storage warning with Toast
-   - [x] Exposed to JS via `AndroidBridge` (`getStorageInfo`, `clearCaches`, `getAvailableStorage`)
+   - [x] Exposed to JS via `AndroidBridge` (`getStorageBreakdown`, `clearCaches`, `getAvailableStorage`); this line named the first `getStorageInfo` until 2026-11-22, a method that never existed
 
 6. **Browser sign-in callback relay** (`AndroidBridge.kt`, `MainActivity.kt`)
    - [x] `openExternalUrl()` opens the authorisation URL, in a Chrome Custom Tab for https

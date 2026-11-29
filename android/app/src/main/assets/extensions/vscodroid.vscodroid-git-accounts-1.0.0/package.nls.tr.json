@@ -1,0 +1,10 @@
+{
+  "displayName": "VSCodroid Git Hesapları",
+  "description": "Push, pull ve klonlamanın terminal olmadan çalışması için GitHub ve GitLab'de oturum açın",
+  "command.signInGitHub": "VSCodroid: GitHub'da oturum aç",
+  "command.signInGitLab": "VSCodroid: GitLab'de oturum aç",
+  "command.cloneFromGitLab": "VSCodroid: GitLab'den klonla",
+  "command.signOut": "VSCodroid: Bir Git hesabından çıkış yap",
+  "command.chooseRepoFolder": "VSCodroid: Depoların kaydedileceği yeri seç",
+  "command.setIdentity": "VSCodroid: Commit Adını ve E-postasını Ayarla"
+}

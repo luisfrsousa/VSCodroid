@@ -7,6 +7,314 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Bundled OpenSSH `scp` and `sftp` alongside `ssh` and `ssh-keygen`, configured to use `~/.ssh/config` and resolve the bundled `ssh` binary through `PATH`.
+
+## [1.11.0] - 2026-11-24
+
+### Added
+
+- The process monitor warns, naming the file, when Settings shows **Vscodroid > Antigravity: Run Engine** on but the settings file keeps it off: an error VS Code works around, over 1 MiB, or nesting past 64 levels.
+- A notice says when sending the changes a program made while a device folder, or another folder, opened fails partway.
+- Bundled first-party extensions (`saf-bridge`, `process-monitor`, `serve-network`) now ship full 13-locale translations enforced in CI.
+- Sideload toolchain digest manifests now enforce ECDSA P-256 signature verification (`toolchains.sha256.sig`) using the embedded release public key alongside release workflow signing and R8 keep verification.
+
+### Changed
+
+- A dotfile or `~/.vscodroid/data/Machine/settings.json` that links into a missing folder is left alone, without the app's text, until a later launch or setup can write it.
+- A one-letter suggestion picked over a word that a keyboard reopened, such as `I` over `is`, is typed after the word on every pick, where from the seventh in a row it replaced the word, because a stale letter from the keyboard looks the same.
+- Rebased the Code-OSS server to `1.141.2` with hardened deferred-render IME EditContext synchronization.
+
+### Fixed
+
+- A save made just before a device folder's subfolder is renamed reaches the device under its last name also when the rename reaches the disk first or another rename follows.
+- A file made or saved in a subfolder just after it is renamed, or a save held back there, is sent under the new name instead of staying inside VSCodroid.
+- A file deleted in a device folder's subfolder just after the subfolder is renamed is deleted on the device too.
+- A folder renamed twice in quick succession, or inside a folder just renamed, ends up on the device under its last name only.
+- A folder renamed onto a name and deleted there before another folder is renamed onto that name is deleted on the device instead of coming back at the next open, or a notice says it stays.
+- Renaming a folder in a device folder no longer sends again files you have not changed since they were sent, a leftover of an earlier rename that gave way to another onto the same name.
+- A folder moved out of a device folder is no longer taken for the rename of an unrelated folder arriving within the same second, which overwrote the departed folder's files on the device.
+- A folder renamed onto an existing empty folder in a device folder is watched under that name, so saves directly inside it reach the device.
+- A folder moved into a folder that reaches the device while a write to the same storage is running is moved whole once that write ends, instead of being dropped with a notice.
+- A folder renamed through a name another folder takes right after ends up on the device whole under its last name, instead of staying under its first name beside a copy without its `.git`.
+- A folder moved into a folder made just before it is moved whole, instead of also being made again from the copy, also when the new folder is renamed right after.
+- Deletes and renames a program makes in a device folder's copy while the folder opens reach the device instead of being undone.
+- When opening another device folder fails, what a program saved, deleted or renamed meanwhile in the folder already open reaches the device once its watcher is back.
+- A file a program saves while a device folder opens, after the open has read it, is sent once the folder is open.
+- A save that lands just as a device folder's open puts the device's newer copy in place is kept beside it as a `.local-` copy instead of being lost, or as far as it could be copied, with a notice, when the disk is full.
+- Opening a device folder no longer keeps a `.device-` copy of a save VSCodroid itself delivered and you edited since, also after its folder was renamed.
+- A save no longer writes over another app's edit when reading the device file ends before its reported size.
+- After a save the device folder refused before writing anything, a shorter device file is kept as a `.device-` copy instead of being written over.
+- A delete or new file waiting for another folder's write to the same storage no longer stalls a device folder's saves for up to ten seconds.
+- A delete that gives up waiting for another folder's write says so instead of blaming the device folder.
+- The first open of a device folder after an update from 1.10.1 or earlier keeps unchanged files only the app's copy holds inside the app, instead of putting back documents deleted on the device.
+- A file whose save or creation never reached a device folder is sent at the next open, even where an earlier open kept it inside the app.
+- A file only VSCodroid's copy of a device folder holds is sent when the folder opens even behind more than 2,000 files the app keeps inside it, instead of staying behind them without a notice.
+- An edit of a file the device held at over 50 MiB reaches the device folder after the device deletes the file, instead of staying inside the app.
+- An open that cannot read a device folder's record no longer rewrites it, which kept copies of documents deleted on the device inside the app for good.
+- When the device replaces a file with a folder, an app copy that cannot be proved new stays inside the app with a notice instead of being sent into the device folder.
+- An edit made to the copy a removal left when the app was killed is kept under a name of its own and sent to the device folder.
+- Files an open keeps inside the app because they may have been deleted on the device get a notice of their own that names one and says saving it again sends it.
+- An open that lists a device folder only in part and cannot read its record now tells of the files it keeps inside the app, and leaves those in folders it could not list for the first open that can.
+- A save still queued or arriving when a device folder closes, or inside a renamed folder the device stored under another name, shows the notice that the only copy is inside VSCodroid.
+- Running a file while the offer to reopen a device folder by its name is up no longer makes Reopen and Don't Ask Again do nothing.
+- The warning about a folder on shared storage keeps a digest of the editor server's note in the editor's storage instead of the note, which holds the server's run key.
+- A change of navigation device, night mode or keyboard no longer ends a word being composed in the editor or brings back a keyboard put away just after it.
+- On Android 10 to 14 the extra key row counts the navigation bar and the camera cutout when it measures the page above the keyboard, so it no longer stands down, or stays down, over a page with room for it.
+- On Android 10 to 14 the alternates of a long-pressed key line up with their key when the navigation bar or the camera cutout is on the far side of the screen.
+- After the screen is turned, a keyboard that underlines words no longer replaces the last letter of a word with another letter when the two differ once accents are ignored, such as é over o: the new letter is typed at the caret.
+- Each further letter such a keyboard sends over the same word after a turn is typed at the caret too, while the caret is where the letter before it left it.
+- A keyboard that keeps sending one stale letter has the seventh typed at the caret like the six before it, instead of over the word, leaving seven copies of the letter.
+- A word before a single space that a keyboard grows by a letter, such as `the` to `then`, takes the letter instead of it landing after the space, though a stale growth now goes into the word too.
+- A keyboard taking back its own correction, such as `you` back to `u` after its space is deleted, is applied instead of typing the letter after the word.
+- A program built for Android that an extension starts by its full path gets the terminal's exec interceptor and its own path, unless the start names, runs in or searches `~/.gemini`.
+- `spawnSync` and `execFileSync` from an extension start such a program through the system loader, as `spawn` and `execFile` do.
+- The editor server's start and an extension's start of a program no longer hang when the Antigravity engine's note or the machine settings file is a FIFO.
+- With **Vscodroid > Antigravity: Run Engine** off, a start of the engine with the system loader named in front of it, also in a shell command, fails with `EACCES` instead of running the engine.
+- A second launch during setup can no longer turn **Vscodroid > Antigravity: Run Engine** back on after setup turned it off for a phone restored from a backup.
+- The process monitor no longer offers to turn the Antigravity engine on in a window where the engine is already running.
+- The process monitor lists programs started through the system loader, such as clangd, under their own names, and counts clangd as a language server.
+- A program an extension starts through the system loader appears under its own name in the process monitor when the extension sets `argv0`.
+- The process monitor's status item says it has no process data after 30 seconds without any, instead of showing its loading text for good.
+- The editor server's heap ceiling setting says it takes effect when the editor server next starts, not when the app does.
+- Loading a glibc native module, such as Copilot's, no longer resets the editor server's environment to the one it started with, which dropped the DNS proxy's variables.
+- `xdg-open` in the terminal reports the editor's error status when the answer is cut short after it, instead of exiting as if the link had opened.
+- Stop Server from the notification no longer freezes the screen for up to a few seconds.
+- The setup notification no longer offers Stop Server, which stopped the service while setup was still unpacking.
+- A toolchain install that finds a file, folder or link in the way of one of its files says the install failed, instead of asking for free space; it stops before writing anything, or takes its copy back when a folder holds the name of a command.
+- A toolchain removal that cannot take the files says the removal failed and keeps offering Remove, instead of a Retry that downloads the pack again.
+- Install is no longer ignored after Cancel on a Play download that Play could not cancel, such as one already delivered.
+- After Cancel on a toolchain downloaded from GitHub, Install is offered once the download has stopped, instead of being refused with "That toolchain is already being installed."
+- A toolchain install short of space first removes the temporary files a killed copy left and measures again.
+- At first run, the reason the last toolchain download failed is shown before the editor opens, instead of being dropped.
+- At first run, Play's mobile-data question is asked once the setup screen is back in front, instead of while it is in the background.
+- A `~/.bashrc`, `~/.bash_profile`, `~/.tmux.conf`, `~/.ssh/config`, `~/.pip/pip.conf` or `~/.vscodroid/data/Machine/settings.json` that links to a missing file stays a link, and the app's text is written where it points.
+- Git over ssh works when `~/.ssh/config` is deleted or links to a missing file, using the default key and known hosts, instead of failing with `Can't open user config file`.
+- A `~/.bashrc`, machine `settings.json` or the app's git configuration left full of NUL bytes is written again at the next launch.
+- A machine `settings.json` that starts with a byte order mark gets the settings the app adds.
+- A download the editor page cannot read, such as one from a webview or a `data:` link, is refused before the save picker opens, instead of failing after you named the file.
+- An SSH key generation that was cut short no longer leaves its staging folder, which holds a private key without a passphrase, in the app's storage: the next one removes it.
+- The SSH key list no longer blocks on a public key file that is a FIFO or a device, and skips an oversized one.
+- The server's output is redacted in linear time: a 32,000-character line with a credential-like name no longer holds up the output for about two seconds.
+- An unfinished toolchain reinstall no longer walks the toolchain's whole tree at every launch.
+- A projects folder that resolves into `~/.ssh`, `~/.claude` or another location that must stay unreadable, or that a credential link such as `~/.npmrc` points into, also a link to a file that does not exist yet, is no longer served to webviews; a link made after the editor loaded counts from the next page load.
+- Webviews can no longer read the SSH key, the key to the extension secrets, the WebView's stores or the connection token through a folder written as `/data/data/<package>`.
+- Sizes in translated messages use the language's decimal separator, and French and Russian use their own unit names, such as `Mo` and `МБ`.
+- The Spanish, French, Italian and Portuguese notice for kept device edits says they are the device's edits, and smaller wording slips in other translations are corrected.
+- The tools picture in Get Started shows C/C++ beside Java and Ruby.
+- CI refuses a user guide or `LEGAL_NOTICES.md` naming a mirrored Python wheel without its pinned version, and a `NOTICE.md` without a row for it.
+- CI refuses a user guide naming another npm major than the one that ships, and free-space figures that differ between the README, the guide and the requirements document.
+- CI refuses a Markdown table that does not render as written.
+- CI refuses a release plan, technical specification or bug report form that states another app version than `build.gradle.kts`.
+- The release build refuses a user guide whose tool versions differ from what the build resolved, and a documented free space that differs from what setup asks of the APK.
+- The release build fails on a lint report carrying the label Play Console blocks on.
+- The Ruby toolchain no longer lacks gem code kept in folders named `test`, `spec`, `doc` or `ri`, so `require "test/unit"` works.
+- The build takes the musl loader that the Claude Code CLI runs on only from the package data it verified, and refuses a package with bytes after that data.
+- The native build scripts read their output and work directories only from names of their own, not from an `OUT_DIR` or `WORK_DIR` a shell exported, which they cleared and wrote into.
+- `scripts/fetch-vscode-oss.sh` puts the server tree in place only after its checks pass, so a refused tree is no longer left for the next build.
+- The privacy policy says the Antigravity setting governs only what an extension starts by naming the engine, not a program told what to run, and that the editor makes some of the listed connections on its own.
+- `NOTICE.md` names `libselfexe.so` as built here, gives ICU's licence as Unicode-3.0 and attributes `libc++_shared.so` to Termux under NCSA.
+- `CONTRIBUTING.md`'s steps for bundling a tool name the code and the lists a new binary has to be added to.
+- `NOTICE.md` gives numpy's licence as BSD 3-Clause with parts under 0BSD, MIT, Zlib and CC0 1.0, not BSD 2-Clause, and `LEGAL_NOTICES.md` quotes the expression the wheel declares.
+- The user guide explains the 800 MB setup asks for as the files plus their allocation on disk and a small margin, not working room, and the README calls its core size the files' own.
+- The README and the user guide no longer quote unmeasured figures: 400-700 MB of memory for the app, and the Antigravity engine's download, unpacked and memory sizes.
+- Updating `ms-python.python` from Open VSX no longer breaks Python environment activation or shell detection on Android.
+- Device-folder synchronization no longer clobbers concurrent mirror files, exhausts cursors on deep trees, or drops edits when inotify overflows.
+- Uninstalling an optional toolchain on Play Store builds now releases its asset pack instead of reinstalling it on the next launch, and partial uninstalls or aborted cross-root upgrades leave toolchain metadata consistent.
+- Downloads no longer report contradictory outcomes or keep partial files when completion races an active write or open destination picker.
+- WebView port switching, main-frame virtual CDN navigation, workspace resource roots, and loopback proxying now track active server restarts and reject unauthorized main-frame or non-read requests.
+- Closing or recreating the app now dismisses all modal dialogs, unblocks forced-removal confirmations, and shuts down the bridge disk executor.
+- Right status bar items remain reachable with TalkBack and hardware keyboards, portrait Welcome shortcuts wrap without clipping, and `AlertDialog` buttons meet WCAG 2.1 AA contrast in light and dark modes.
+- Backward selections in lent keyboard contexts, cancelled `ExtraKeyRow` multi-touch gestures, and `LongPressPopup` inset clamping and rounded corners now behave reliably.
+- Bundled extensions clear pending bridge timers on reply and deactivation, restrict Run File to local workspace schemes, avoid `NaN%` storage readings, and prefer resolved LAN addresses when advising dev-server binds.
+- Process monitor metrics now survive bootstrap exit and server adoption by preloading into `server-main.js`.
+- Cross-port `127.0.0.1` and loopback alias requests inside the WebView are isolated from editor session cookies, redirecting safe subframe navigations to `localhost` and rejecting unsafe or alias requests.
+- SSH key generation and lookup bridge methods now strip trailing public key comments before returning keys over the workbench channel.
+- PtyHost worker threads close their message port on disconnect and honor immediate `SIGKILL` escalation instead of stalling three seconds on teardown.
+- Extension host reconnections clear failed or closed paused pipe sockets instead of locking out subsequent worker dials.
+
+### Security
+
+- Replaced `'unsafe-inline'` in the webview pre-frame CSP with an exact SHA-256 script digest verified during packaging, and dropped wildcard `127.0.0.1` ports from the web worker iframe CSP.
+
+## [1.10.1] - 2026-11-21
+
+### Fixed
+
+- The Toolchains screen quotes Codex at 153 MB to download and 395 MB installed, up from 134 MB and 375 MB, which were below what the pack weighs, and every toolchain's figures leave room for the next build of its package.
+- The README, the user guide and the requirements document quote the sizes the app does and measures: a core download of about 210 MB (they said 270 MB), about 840 MB with Ruby and Java and 1,120 MB with C/C++ (830 and 1,090), 840 MB of free space for a Codex install (770), and 50 MiB for the largest file a device folder carries (50 MB).
+- An open that keeps a file inside the app because it cannot tell the file from a document deleted on the device now says so once, where it said nothing: over a record that could not be read, and, for a file older than the record in a folder the device lists as empty, at each open.
+- On a launch that cannot see shared storage, a `~/projects` link that points anywhere but a folder called `projects` is no longer taken as the folder the install works in, which the editor serves to webviews as a whole.
+- The release build refuses a toolchain ZIP larger than the download size the Toolchains screen quotes, and reads each toolchain's sizes from its own entry only, never from a comment or the next toolchain.
+- CI refuses a README, user guide or requirements document whose toolchain sizes or totals differ from the registry, and the release build refuses a documented core size that differs from the APK's.
+
+## [1.10.0] - 2026-11-21
+
+### Added
+
+- The Google Antigravity extension starts its engine and shows its panel, once **Vscodroid > Antigravity: Run Engine** is turned on in Settings; the engine is off by default because other apps on the phone can reach it while it runs.
+- **Vscodroid > Antigravity: Run Engine** is turned off again on a phone that restores VSCodroid from a backup or a transfer.
+- The privacy policy states that the Antigravity engine's version check (`--version`) still runs the downloaded program while the engine is turned off.
+- A program built for Android that an extension downloaded into the app's storage starts through the system loader when the extension calls `spawn` or `execFile`, instead of failing with `EACCES`, except one in `~/.gemini` while that setting is off.
+- `pip install cryptography` succeeds: prebuilt Android builds of `cryptography` and of `cffi`, which it needs, are among the wheels pip is pointed at. This reaches 1.9.0 as well, which reads the same list.
+- OpenSSL's legacy provider ships with the app, so Python's `cryptography` loads without a warning and the algorithms OpenSSL 3 moved out of its default set, such as the RC2 of an old PKCS#12 file, work again.
+
+### Fixed
+
+- Saving a download over a file you already have no longer freezes the editor while a large file is copied into it.
+- In the terminal, Ctrl or Alt latched on the extra key row and then a letter typed on a keyboard that underlines words sends the control character alone again, without the letter before it.
+- On Android 12 and later the low storage warning is shown; it was dropped before the screen could show it.
+- The action button of a toolchain card shows its whole label at the largest font and display sizes.
+- An install made on Android 10 keeps its projects folder in the app's storage after the phone is updated, even when another app has made a folder of that name on shared storage.
+- On Android 12 and later, a notice shown only once while the app runs, such as the one about a workspace that spans several device folders, waits for the app's return when it arrives in the background instead of being dropped.
+- On Android 12 and later, the notice that the server is taking longer than usual to start closes when the server starts instead of staying over the editor, also after a font size or language change, which no longer shows it twice.
+- The notice that the server crashed repeatedly or could not start no longer appears for a moment under the page that says so.
+- The page that says the server stopped is no longer skipped when the editor starts to reload at that moment, which left a blank screen.
+- The notice that another app is using the editor's port comes back until it is answered, after a font size or language change or after closing the app from the recent apps, and no longer comes back wrongly after Stop Server.
+- The notice that another app is using the editor's port offers Stop Server itself and names it in its text, for a phone with notifications turned off.
+- An install tapped on the Toolchains screen before the setup that follows an update has finished opens the setup screen instead of unpacking over it, and that screen says to wait for setup and install again.
+- A save made just before its folder is renamed in the editor, and a file made there, reach the renamed folder on the device; they used to wait for the next save or the next open.
+- A keyboard put away after the screen is turned stays down when a text box other than the editor has the focus, such as Quick Open or the find box; the next touch used to bring it back.
+- A file another app deleted from a device folder is no longer put back there when the app's copy of it could not be read as the folder opened.
+- An edit that lands just as the app removes its copy of a file another app deleted from a device folder, or replaced there with a folder, is kept as `<name>.local-<time>` and a notice says so.
+- An edit that lands just as the app is killed while it removes its copy of a file another app deleted from a device folder is kept as `removed.local-<time>` and reaches the device, instead of staying in the app under a name that is never sent.
+- A file made in a device folder that is still empty, whose creation was cut short when the app was killed, is sent at the next open instead of waiting for another file to appear there.
+- A Backspace on a word of two letters from outside the Basic Multilingual Plane, such as Adlam or Osage, that a keyboard reopened is applied at once instead of being refused six times first.
+- The editor's limit of six refused keyboard writes starts again after half a minute without one, so refusals at separate moments no longer add up until a stale write is applied and doubles a word.
+- After the screen is turned, the first letter typed on a keyboard that underlines words, such as Gboard 10.8, is typed at the caret instead of being lost, replacing the last letter of the word when both are letters of the basic Latin alphabet, or going into an earlier word with the same text.
+- Suggestions appear while a word is typed on a keyboard that underlines it, such as Gboard; they used to wait until the keyboard was put away or the editor was tapped.
+- Suggestions open after the key of a Thai tone mark, a vowel sign or a combining accent on a keyboard that underlines words, as they do after a letter; they used to wait for the next letter.
+- Clear Caches no longer unlinks the sockets in the editor's temporary directory, so git sign-in prompts and the `vscodroid` command keep working until the next restart.
+- The first-run toolchain picker is marked answered when the downloads it started have ended, so a start that ends in the middle of them shows it again instead of dropping the packs not yet fetched, and a screen made again while they run does not ask a second time.
+- The Get Started walkthrough no longer says that every TypeScript file runs from the play button; the user guide lists the cases that fail.
+- A save after a write the provider cut short no longer keeps the app's own half-written bytes as a `.device-` copy and says another app edited the file, while the file still starts with those bytes.
+- The user guide says where settings are kept: the User tab's in the editor's storage, the Remote tab's in `~/.vscodroid/data/Machine/settings.json`.
+- The user guide's troubleshooting section explains `Permission denied` from a terminal command on a file another app saved in shared storage, and how to bring the file in.
+- The user guide names two limits of device folders and downloads: a program that deletes or renames inside a device folder while it opens, and a download saved over an existing file that the storage fails to finish.
+- The privacy policy names both installer package names that mark an install as coming from the Play Store.
+- A file deleted from a device folder is no longer put back at a later open when the app's record of that folder was missing or written by an older version.
+- A file in a device folder that grew past 50 MB is no longer put back with its old content after it is deleted on the device. A copy whose row 1.9.0 dropped is covered once the folder has been opened on this version while the file is still there.
+- For a file in a device folder whose name is too long to take `.local-<time>` whole, the app's copy is kept beside it under a shortened `.local-` name, so the device's newer copy comes in again.
+- For a file in a device folder whose name is too long to take `.device-<time>` whole, another app's edit is kept beside it under a shortened `.device-` name, so the app's newer copy reaches the device.
+- A device folder picked while the app was being restarted opens once the editor is up, instead of the folder open before it.
+- A sign-in that comes back after the editor reloaded says the editor restarted and to sign in again; it used to end in silence.
+- The notice that a sign-in was cut off by an editor restart no longer comes back after a font size or language change or an update.
+- Leaving the editor just as the folder picker or a download's save dialog was about to open no longer crashes the app.
+- The message for a device folder that failed to open names the error instead of ending in "null".
+- After an update, the git sign-in prompt and the `vscodroid` command no longer keep running the previous version's script when a toolchain is removed or repaired while setup unpacks.
+- A Stop Server pressed while the server was still starting, or while the app was reconnecting to an editor on a temporary port, no longer leaves the editor server running in the background.
+- Opening VSCodroid again just after Stop Server no longer leaves "Starting server..." on the screen with the server already running behind it.
+- Connecting or removing a game controller, a remote or a keyboard with a D-pad no longer reloads the editor.
+- A start of VSCodroid shows the splash while its file checks run, instead of holding the screen until they end.
+- A connection to the editor's port that sends nothing is closed after 10 seconds instead of two minutes, so silent connections from another app no longer hold all 32 slots for that long.
+- Another app that keeps connections open to the editor's port can no longer keep the editor from starting or loading: with every connection in use, a new one takes the place of the oldest that another app opened.
+- An editor connection that ends while its other half is still reading or writing no longer risks that read or write landing on another file or socket.
+- A file made in a device folder at the moment the app keeps a copy beside it as `<name>.local-<time>`, or puts a copy back under its own name, is no longer replaced by that copy.
+- The server build completes the Copilot extension's `@github/copilot` package from its source, so a build no longer comes out with files missing: one published build had lost two, and the sixteen files of `sdk/queries` were in some builds and not in others.
+- A server tree whose `@github/copilot` package is not the expected set of files is refused when it is built and when it is fetched.
+- The Codex toolchain card quotes 375 MB, up from 360 MB, so the pack of a newer Codex build still fits its recorded size.
+- A .bashrc or machine settings.json that is a link, as when it is kept in a dotfiles repository, stays a link when VSCodroid adds or updates its own lines in it; the repository's file gets them. A linked .bashrc that opens with VSCodroid's header and holds text of your own after it is left as it is.
+- A .npmrc that is a link keeps only your own lines: the two npm settings this phone needs go into npm's global file, where your file still overrides them, and a copy of them that VSCodroid wrote into the file before it was linked is taken out.
+- A toolchain removal that runs while a file is being written no longer deletes that file's temporary file, which made the write fail.
+- A .bashrc that starts with VSCodroid's header but has text of its own after it is kept as ~/.vscodroid/bashrc.before-repair before the repair replaces it, and a text an earlier repair kept there is not written over.
+- A toolchain install whose links could not be made fails and asks for free space, instead of being recorded as installed with a tree that does not run.
+- After Stop Server, a webview of the earlier editor page is no longer sent the new connection token at the old port.
+- A workspace folder that holds the sign-in files of Claude Code, Codex or the cargo, Maven, Gradle, Azure, Google Cloud and git tools is no longer readable by webviews.
+- The log no longer carries the device folder named by a failed folder sync, or the document of a download that could not be saved or removed.
+- Coming back from the Open Folder picker after more than five minutes no longer reloads the editor ahead of the folder you chose.
+- The About dialog is no longer opened on a screen that has already closed, which could end the app.
+- The notice about an old system WebView is marked as seen when it is dismissed, so a screen closed under it no longer hides it for good.
+- A file deleted on the device is no longer put back there under a made-up name when the app was killed while removing its copy; the copy left behind is deleted at a later open, once it is matched to the deleted file.
+- A settings file whose lines end in a bare carriage return is read the way the editor reads it: the readers of the heap ceiling and of the managed settings no longer miss keys that follow a comment.
+- A save made while another write to the same device folder was still finishing is no longer held back and announced as kept inside the app; it is sent.
+- Behind a manual or global HTTP proxy with an empty bypass list, the Markdown preview and other webview panels showed the proxy's error page, because the editor's own server was fetched through the proxy, which also logged the connection token; that fetch now never uses a proxy.
+- Setup and the Python repair remove the temporary file a killed copy left before they refuse for lack of room, so a nearly full phone is no longer asked to free the size of that file.
+
+## [1.9.0] - 2026-11-16
+
+### Added
+
+- **View: Toggle Full Screen** hides the status and navigation bars, and the choice is kept for the next launch.
+- Zen Mode hides the status and navigation bars too, and shows them again when it ends unless full screen was already on.
+
+### Changed
+
+- The minimum Android version is now 10, down from 11.
+- Enter accepts an editor suggestion by default only when it changes the text, so pressing Enter after a word already in the file starts a new line.
+- Format Document uses the bundled Prettier for JavaScript, TypeScript, JSON, CSS, HTML and the other languages it covers without asking which formatter to use; a formatter chosen for one of those languages in Settings still wins, and one chosen for every language does not.
+- The Java toolchain checks HTTPS connections against Mozilla's list of trusted certificate authorities instead of OpenJDK's own.
+- A Java toolchain installed earlier keeps OpenJDK's certificate list until it is removed and installed again.
+- On Android 11 and earlier the low storage warning, and on every version the notice about a workspace that spans several device folders, are shown once while the app runs, instead of at every start of its screen.
+
+### Fixed
+
+- Characters typed on the soft keyboard no longer disappear from terminal commands.
+- In the terminal, the first character typed after Enter is no longer lost when typing fast.
+- In the terminal, a word still underlined is kept when Enter follows at once or the terminal loses focus.
+- The keyboard no longer goes away after a file is opened for the first time from Quick Open.
+- The keyboard no longer goes away a moment after the screen is turned, as it did on some phones.
+- A keyboard put away with Back stays down when the screen is turned right after, or while a word is still underlined, on a phone where Android gives the app the Back key.
+- After the screen is turned with the keyboard put away, a scroll no longer brings the keyboard back.
+- Turning the screen while the keyboard underlines a word no longer doubles the word, writes it over another word of the line or deletes text after the caret.
+- After a turn of the screen with a word underlined, the next letter typed can still, rarely, be lost or replace the word's last letter.
+- Tapping into a word or opening a file no longer counts as an edit on a keyboard that underlines words, so the file is not saved again and Undo gains no empty step.
+- The first letter typed into a file just opened no longer repeats the file's first word on a keyboard that underlines words.
+- The editor's context menu scrolls with a finger when it does not fit the screen.
+- A tap on the color square beside a CSS color opens the color picker.
+- A finger can drag the caret while a peek view is open.
+- A chord started from the extra key row, such as Esc Esc, Ctrl+K Z or Ctrl+K Ctrl+S, keeps the keyboard up and takes the next key as its second key.
+- Ctrl then C or X on the extra key row copies and cuts in the editor and in text boxes.
+- Enter on a keyboard that underlines words carries a Ctrl or Alt latched on the extra key row, and the latch no longer reaches the next letter.
+- Pasting while the soft keyboard still underlines a word no longer repeats the pasted text or the word.
+- Inside a word the soft keyboard underlines, a character or Tab from the extra key row, or Enter on a hardware keyboard, no longer garbles the word.
+- On a keyboard that underlines words, a suggestion list that opened by itself follows the letters typed, so Tab from the extra key row or Enter on a hardware keyboard no longer puts an older suggestion over the word.
+- With several cursors, a letter or Backspace typed on a keyboard that underlines words acts at every cursor instead of copying the first cursor's word to the others.
+- With several cursors, a suggestion or a correction from the keyboard goes to the first cursor, and the other cursors are dropped.
+- An inlay hint that appears while a Korean syllable is being typed no longer splits the syllable.
+- A touch just outside the editor's suggestion list closes the list instead of accepting its first suggestion.
+- A check mark in a menu no longer covers the first letter of its item, and an item's highlight covers its whole row.
+- A status bar item at the edge of a narrow screen is hidden whole instead of cut in the middle of a word.
+- The Chat buttons in the title bar open and close with one tap.
+- The selected item of the activity bar is no longer cut at its edge, and the UI Scale list no longer has a tooltip over its first row.
+- At the largest font and display sizes, the buttons of the About, Open Source Licenses and crash report dialogs stay on screen, and so does Cancel while toolchains install.
+- The Installed badge on a toolchain card and the Ctrl and Shift labels on the extra key row are no longer cut off at a large font size.
+- On Android 12 and later, a notice too long for two lines is shown whole in a dialog while the app is on screen, instead of being cut off.
+- A long notice that arrives while the app is in the background is shown whole in a dialog at the next return to the app, unless the app's process ended in between.
+- The Chat side bar no longer opens for a moment on the first launch.
+- A download saved over an existing file replaces it whole instead of leaving the end of the old file behind.
+- A download that fails or is cancelled before it has fully arrived leaves the file it was to replace as it was, unless that file was empty, in which case it is removed; a failure while that file is being replaced can still leave it partly written.
+- The notice after a download names the file as it was saved when its name was changed in the save dialog.
+- `git log`, `git diff` and other paged git commands print in the terminal instead of stopping with a pager error.
+- Clone Repository in Source Control completes, with and without submodules.
+- `irb`, `rake` and the other gems bundled with the Ruby toolchain start, on new and existing installs.
+- The first start after an install or an update shows the setup screen at once instead of a dark, empty window.
+- The setup bar moves from the start instead of standing empty while the app measures the storage space it needs.
+- The setup screen shows its progress again after a return from another setup screen.
+- A setup error names the step that failed.
+- Setup no longer asks for storage space for bundled extensions it will skip.
+- Reinstalling the C/C++ toolchain from a GitHub release counts its files already installed when it checks for storage space.
+- A restart of the editor's server no longer leaves the previous editor process running when its record file could not be written.
+- When another app holds the editor's port at startup, the editor says so and returns to your settings and sign-ins at the next start instead of losing them for good.
+- Starting the app no longer removes the files of a toolchain download or install that is still in progress.
+- Reading a device folder no longer keeps the processor busy while the app that provides the folder has no data to give.
+- A notice says so when a save finds that another app changed the file in the device folder and the device's version is kept beside it as `<name>.device-<time>`.
+- A notice says so when a device folder holds a newer version of a file than an edit that never reached it, and the app's edit is kept beside it as `<name>.local-<time>`.
+- A file another app deleted from a device folder while an edit made in the app had not reached it is put back with that edit at the next open of the folder, instead of at the one after.
+- A delete in a device folder that gives up waiting for another write is reported as not deleted, not as a file another app changed.
+- A delete in a device folder that gave up waiting for another write no longer keeps its folder from being deleted later.
+- A folder renamed or moved in a device folder that does not reach the device is reported once, with each file edited in it just before, instead of twice or not at all.
+- Choosing a recent device folder whose permission was withdrawn no longer blocks removing its local copy in Manage Device Folder Storage until the app restarts.
+- With a device folder open, Open Folder > In the app's storage starts in `~/projects` instead of in the folder that holds the app's copies of device folders.
+- Returning to the app no longer reloads the editor a second time when it finished loading while the app was in the background.
+- The browser's return to the app after a sign-in is accepted once; a repeat of the same return is ignored.
+- The Jupyter extension's kernel picker lists its kernels, so notebook cells can run.
+- The description of the C/C++ toolchain names clangd beside clang and lld.
+- The editor server's log files keep recording after one failed switch to a new file.
+- The process count in the status bar no longer shows a reading dated in the future as current.
+- The app's log files and crash reports no longer record a password inside a URL, or the editor's internal run key from a page message.
+- A Markdown preview or an extension's view can no longer read the editor's internal run key from a temporary file.
+
 ## [1.8.0] - 2026-11-09
 
 ### Added
@@ -1382,7 +1690,11 @@ This release represents the cumulative work across milestones M0 through M5, bri
 - Health check polling for server readiness
 - Android intent handling for "Open with VSCodroid"
 
-[Unreleased]: https://github.com/rmyndharis/VSCodroid/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/rmyndharis/VSCodroid/compare/v1.11.0...HEAD
+[1.11.0]: https://github.com/rmyndharis/VSCodroid/compare/v1.10.1...v1.11.0
+[1.10.1]: https://github.com/rmyndharis/VSCodroid/compare/v1.10.0...v1.10.1
+[1.10.0]: https://github.com/rmyndharis/VSCodroid/compare/v1.9.0...v1.10.0
+[1.9.0]: https://github.com/rmyndharis/VSCodroid/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/rmyndharis/VSCodroid/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/rmyndharis/VSCodroid/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/rmyndharis/VSCodroid/compare/v1.5.0...v1.6.0

@@ -106,9 +106,30 @@ class ToolchainCardState(private val mode: ToolchainCardMode) {
      *
      * Cleared by any report about the pack, which every route out of the
      * uninstall now makes: the removal itself, a record that could not be
-     * written, a record that never named the toolchain, and a decline.
+     * written, a record that never named the toolchain, a decline, and a removal
+     * that could not read the record or take the files, which is UNKNOWN with a
+     * reason so the card goes back to Remove rather than to a Retry that installs.
      */
     private val removing = mutableSetOf<String>()
+
+    /**
+     * Downloads the user cancelled whose end is still to be reported, by pack name: the HTTP transfer's
+     * id, or null for a Play download.
+     *
+     * Install offered at the tap was answered wrongly on both paths. On Play, the CANCELED that arrives
+     * later ends the manager's request for the pack by name, so an Install tapped before it had its own
+     * request ended: the screen took the pack off its outstanding list and could hand the Play listener
+     * back while the new download ran, and the toolchain was installed only at the next launch's
+     * reconcile. Over HTTP the cancelled transfer holds the pack until it stops, so an Install tapped
+     * before that was refused and the screen said the toolchain was already being installed. The card
+     * offers nothing until then.
+     *
+     * Ended by a report about the pack that is not a download still running, by an HTTP transfer leaving
+     * the process's snapshot ([setDownloading]), which covers one another manager began and reports to,
+     * and by [endCancelWaits] when the screen next starts, so a report this screen did not hear holds
+     * the card for no longer than that.
+     */
+    private val cancelling = mutableMapOf<String, Long?>()
 
     /** Position of [packName] among [items], or -1 when no card shows it. */
     fun positionOf(packName: String): Int = items.indexOfFirst { it.packName == packName }
@@ -160,6 +181,10 @@ class ToolchainCardState(private val mode: ToolchainCardMode) {
      * either.
      */
     fun setDownloading(percentByPack: Map<String, ToolchainDownloadProgress>) {
+        // A cancelled transfer no longer in the snapshot has stopped and given the pack back.
+        cancelling.entries.removeAll { (packName, transferId) ->
+            transferId != null && percentByPack[packName]?.transferId != transferId
+        }
         seededDownloads.clear()
         for ((packName, progress) in percentByPack) {
             val latest = latestHttpTransfer[packName] ?: 0
@@ -183,10 +208,16 @@ class ToolchainCardState(private val mode: ToolchainCardMode) {
      * [setInstalled].
      */
     fun updateState(packName: String, status: Int, percent: Int, transferId: Long? = null): Int {
+        // Before the returns below, which skip what they cannot draw: the end of a cancelled download
+        // ends the card's wait whatever else this report is. A report that it is still running is the
+        // progress queued before the cancel took, and leaves the wait.
+        val waitEnded = status !in IN_FLIGHT && cancelling.keys.remove(packName)
         if (transferId == null && packName in seededDownloads) {
-            return if (removing.remove(packName)) positionOf(packName) else -1
+            return if (removing.remove(packName) || waitEnded) positionOf(packName) else -1
         }
-        if (transferId != null && transferId < (latestHttpTransfer[packName] ?: 0)) return -1
+        if (transferId != null && transferId < (latestHttpTransfer[packName] ?: 0)) {
+            return if (waitEnded) positionOf(packName) else -1
+        }
         downloadStatus[packName] = status
         downloadPercent[packName] = percent
         if (transferId != null) {
@@ -246,6 +277,30 @@ class ToolchainCardState(private val mode: ToolchainCardMode) {
         removing.add(packName)
     }
 
+    /**
+     * MANAGER: records that the manager said the end of [packName]'s cancelled download is still to be
+     * reported, and returns whether the card now waits for it. See [cancelling].
+     *
+     * [transferId] names the HTTP transfer, whose end the manager reports on every way out of it, and the
+     * card always waits for that. A Play download (null) is waited for only while its last report is
+     * DOWNLOADING or PENDING. For any other state, or none, nothing here shows that Play reports after its
+     * cancel, and a card without a button would be worse than the old race, so the caller draws the pack
+     * as cancelled at once, as before.
+     */
+    fun setCancelling(packName: String, transferId: Long? = null): Boolean {
+        if (transferId == null && downloadStatus[packName] !in PLAY_REPORTS_ITS_CANCEL) return false
+        cancelling[packName] = transferId
+        return true
+    }
+
+    /**
+     * MANAGER: ends every wait for a cancel's report, for the screen's start, which asks Play and the
+     * process again what is running. See [cancelling].
+     */
+    fun endCancelWaits() {
+        cancelling.clear()
+    }
+
     /** PICKER: ticks [packName] if it is not ticked, unticks it if it is. */
     fun toggleSelection(packName: String) {
         // An installed toolchain is not a choice. Continue starts a fresh install
@@ -283,10 +338,17 @@ class ToolchainCardState(private val mode: ToolchainCardMode) {
      * being true the day the storage message moved, and nothing could notice,
      * because each divisor was a literal beside its own caller. Nothing computes
      * with these strings: every pre-flight works in raw bytes.
+     *
+     * [locale] is the language of the screen. The default locale is the app's own
+     * language, the per-app choice included, which is also how the editor's
+     * language is picked (`EditorLocale.forDevice`).
      */
-    fun sizeFigures(info: ToolchainRegistry.ToolchainInfo): SizeFigures = SizeFigures(
-        download = StorageManager.formatSize(info.downloadSize),
-        installed = StorageManager.formatSize(info.estimatedSize),
+    fun sizeFigures(
+        info: ToolchainRegistry.ToolchainInfo,
+        locale: java.util.Locale = java.util.Locale.getDefault(),
+    ): SizeFigures = SizeFigures(
+        download = StorageManager.formatSize(info.downloadSize, locale),
+        installed = StorageManager.formatSize(info.estimatedSize, locale),
     )
 
     /** The card to draw for [packName] on this screen. */
@@ -312,6 +374,11 @@ class ToolchainCardState(private val mode: ToolchainCardMode) {
             status == null || it.transferId != downloadTransfer[packName]
         }
         return when {
+            // Above the two running branches, whose report or snapshot the cancel has not replaced:
+            // the download is stopping, and an Install now would be ended or refused by it.
+            packName in cancelling -> ToolchainCard(
+                badge = if (packName in installed) ToolchainBadge.INSTALLED else ToolchainBadge.NONE,
+            )
             seeded != null -> ToolchainCard(
                 progressPercent = seeded.percent,
                 action = ToolchainAction.CANCEL,
@@ -359,5 +426,8 @@ class ToolchainCardState(private val mode: ToolchainCardMode) {
             AssetPackStatus.TRANSFERRING,
             AssetPackStatus.REQUIRES_USER_CONFIRMATION,
         )
+
+        /** The Play states a card waits in for the CANCELED its cancel is to be answered with ([setCancelling]). */
+        val PLAY_REPORTS_ITS_CANCEL = listOf(AssetPackStatus.DOWNLOADING, AssetPackStatus.PENDING)
     }
 }

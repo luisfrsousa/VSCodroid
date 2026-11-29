@@ -78,7 +78,8 @@
 # and the text occurs exactly once in the bundle.
 0001 platform|out/server-main.js|platform === 'linux' ||
 0002 userDataPath|out/vs/platform/terminal/node/ptyHostMain.js|case"android"
-0003 ptyHost worker|out/server-main.js|this._worker.once('exit'
+0003 ptyHost worker|out/server-main.js|clearTimeout(this._killTimer)
+0003 ptyHost worker sigkill|out/server-main.js|this._killSignal = 'SIGKILL'
 # 0003 again, for the half of it that is its own bundle. The row above is
 # satisfied entirely by workerAsChildProcess.ts, which the server pulls into
 # out/server-main.js; the process.send-over-parentPort bridge lives in
@@ -87,7 +88,17 @@
 # not reaching the target's graph is exactly what a fingerprint is for.
 0003 ptyHost bridge|out/bootstrap-fork.js|__vsc_disconnect
 0004 extHost worker|out/server-main.js|worker_thread Extension Host
-0005 webview csp|out/vs/workbench/contrib/webview/browser/pre/index.html|script-src 'unsafe-inline'
+0004 extHost paused pipe watch|out/server-main.js|this._extHostPipeStore.clear()
+# 0004 again, for the half of it that is the extension host's own bundle. The
+# row above is satisfied entirely by extensionHostConnection.ts, which the server
+# pulls into out/server-main.js; the loop that dials the server's pipe again
+# after a client goes away lives in src/vs/workbench/api/node/
+# extensionHostProcess.ts and becomes out/vs/workbench/api/node/
+# extensionHostProcess.js, which no row named. Without it every extension dies
+# at the first WebSocket drop, and the server half alone would still pass.
+0004 extHost reconnect|out/vs/workbench/api/node/extensionHostProcess.js|could not reattach to the server
+0005 webview csp|out/vs/workbench/contrib/webview/browser/pre/index.html|script-src 'sha256-el/TS/5fBUMnU8ReiHF6R2lXHp9nt5L5kVHHNXSr188='
+0005 webview service worker disabled|out/vs/workbench/contrib/webview/browser/pre/index.html|const disableServiceWorker = true;
 0006 callback relay|out/vs/code/browser/workbench/callback.html|intent://callback
 0006 callback URI decoding|out/vs/code/browser/workbench/callback.html|const path = params.get('vscode-path')
 0006 callback top-document check|out/vs/code/browser/workbench/callback.html|window.top === window.self
@@ -141,7 +152,9 @@
 0018 debug terminal env|out/vs/workbench/api/node/extensionHostProcess.js|unset ${
 0019 callback nonce|out/vs/code/browser/workbench/workbench.js|vscodroid-nonce=
 0019 callback issuance|out/vs/code/browser/workbench/workbench.js|registerAuthCallback
-0019 callback readiness|out/vs/code/browser/workbench/workbench.js|vscodroid-bridge-ready
+# 0019's readiness row is its own listener for the bridge's ready event. 0035 listens for the same event,
+# twice, so the event's name alone stayed matched with 0019's listener gone; the handler 0019 writes inline is its own.
+0019 callback readiness|out/vs/code/browser/workbench/workbench.js|'vscodroid-bridge-ready', () =>
 0019 callback document|out/vs/code/browser/workbench/workbench.js|__vscodroidCallbackDocumentId
 # 0020 gates on the log line it adds, the only text in its hunk a minifier keeps:
 # the cut itself compiles to `&&!` against a renamed binding. workbench.js is
@@ -195,6 +208,9 @@
 # but restart by focus, which upstream's one pause matches there.
 #
 #  - window start: the buffer's start is re-decided on every cursor change.
+#    0051 moved the line into its test of an unmoved caret, so the text is
+#    0024's as 0051 writes it, and the row fails only when the final source
+#    loses the call.
 #  - start kept at a line end: an edit of the keyboard's that leaves the caret
 #    at the end of its line keeps the start, which only the 20 line limit
 #    moves. Moved there too, the start left the keyboard's copy of the text
@@ -217,15 +233,19 @@
 #    ends, the composition underline and the character bounds all map a buffer
 #    offset through the window's own start. Without the selection's two, a
 #    selection on an earlier line of the window was refused at column 1.
-#  - selection without an edit: the test that sends a textupdate changing no
+#  - selection without an edit: the branch that takes a textupdate changing no
 #    text, a selection the keyboard set, to a caret move of its own instead of
-#    typing the text before the caret again.
+#    typing the text before the caret again. The test that leads there is
+#    0049's _isSelectionOnly, which 0048 and 0049 rewrote from 0024's, and
+#    `.updateRangeStart===` is written by 0049 and 0050 three times more, so
+#    the row names the branch's own text: the lines after the selection
+#    widened as the selection moves up, so the window keeps its end.
 #  - selection as a cursor key: that move is made from source 'keyboard' with
 #    reason Explicit, as a cursor key makes one, so an open suggest list is
 #    refiltered at the new caret. Made as compositionType makes it, with the
 #    reason typing has, it left the list open for Enter to accept at the new
-#    caret. No other call in this bundle reaches setCursorStates through a
-#    `viewModel.` property.
+#    caret. 0049's _dismissOtherCursors makes the same call, which reads the
+#    same once minified, so the row counts the two.
 #  - selection keeps the start, x6: the flag that keeps the window as it is
 #    while that caret move is applied, initialised, set and cleared around the
 #    move, and read where the start is decided, where the lines after the
@@ -244,12 +264,14 @@
 #    The test compiles into one conditional expression with the rest, so a
 #    read placed after it no longer opens a block. It reads the Backspace key's
 #    flag beside it.
-#  - input restarted: the call that asks for an input restart after a rewrite
+#  - input restarted, x2: the call that asks for an input restart after a rewrite
 #    of the window, which restarts input at the end of the task if the text
 #    then differs from what the keyboard knew and the selection does not, as
 #    Android passes the keyboard a selection that changed and nothing else.
 #    Without it Gboard went on offering the words of the text it had, and a
-#    pick wrote over the new text.
+#    pick wrote over the new text. 0046 rewrote the call (it passes whether a
+#    composition was open) and 0050 makes a second one for a refusal, so the
+#    row counts the two; none of the call's text is 0024's own any more.
 #  - what the keyboard knew, x4: the text and selection kept from the first
 #    rewrite of a task, read and set there, and read and cleared at its end,
 #    so that the rewrites of one task restart input once.
@@ -277,17 +299,27 @@
 0024 composition across lines|out/vs/code/browser/workbench/workbench.js x3|.positionBefore(
 0024 composition forward across lines|out/vs/code/browser/workbench/workbench.js x2|.positionAfter(
 0024 editcontext offsets as positions|out/vs/code/browser/workbench/workbench.js x5|this._modelPositionAt(
-0024 editcontext selection without an edit|out/vs/code/browser/workbench/workbench.js|.updateRangeStart===
-0024 editcontext selection as a cursor key|out/vs/code/browser/workbench/workbench.js|viewModel.setCursorStates("keyboard",
+0024 editcontext selection without an edit|out/vs/code/browser/workbench/workbench.js|Math.max(0, this._editContextLinesAfter + this._editContextPrimarySelection.endLineNumber -
+0024 editcontext selection as a cursor key|out/vs/code/browser/workbench/workbench.js x2|viewModel.setCursorStates("keyboard",
 0024 editcontext selection keeps the start|out/vs/code/browser/workbench/workbench.js x6|this._keepEditContextStart
 0024 editcontext lines after the selection|out/vs/code/browser/workbench/workbench.js x7|this._editContextLinesAfter
 0024 editcontext selection start read first|out/vs/code/browser/workbench/workbench.js|{if(this._keepEditContextStart||this._deletingByKey)
-0024 editcontext input restarted|out/vs/code/browser/workbench/workbench.js|this._restartInputIfUnheard(
+0024 editcontext input restarted|out/vs/code/browser/workbench/workbench.js x2|this._restartInputIfUnheard(
 0024 editcontext what the keyboard knew|out/vs/code/browser/workbench/workbench.js x4|this._beforeRewrite
 0024 editcontext restart only for an unmoved selection|out/vs/code/browser/workbench/workbench.js x2|this._previousEditContextSelection.equals(
 0024 editcontext restart by focus|out/vs/code/browser/workbench/workbench.js x2|this._focusTracker.pause()
 0024 editcontext own edits restart nothing|out/vs/code/browser/workbench/workbench.js x3|_applyingInputMethodEdit=
 0024 editcontext Backspace key keeps the window|out/vs/code/browser/workbench/workbench.js x5|this._deletingByKey
+0024 open composition cleared on blur|out/vs/code/browser/workbench/workbench.js|this.domNode.domNode, 'blur', () =>
+0024 open composition read at the restart|out/vs/code/browser/workbench/workbench.js|.composing&&this._compositionOpen)
+0024 restart forced flag|out/vs/code/browser/workbench/workbench.js|this._beforeRewrite.force=
+0024 editcontext initial cursor|out/vs/code/browser/workbench/workbench.js|getPrimaryCursorState().modelState.selection
+0024 editcontext initial window|out/vs/code/browser/workbench/workbench.js|this._primarySelection.startLineNumber
+0024 buffer kept while the caret stays|out/vs/code/browser/workbench/workbench.js|this._caretUnmoved(
+0024 buffer kept for one caret only|out/vs/code/browser/workbench/workbench.js|this._editContextCursorCount
+0024 count taken on buffer sync and cursor drop|out/vs/code/browser/workbench/workbench.js x2|this._editContextCursorCount=this._cursorCount
+0024 editcontext deferred cache sync guard|out/vs/code/browser/workbench/workbench.js|this._syncEditContextCacheIfDeferred(
+0024 editcontext model version and epoch tracking|out/vs/code/browser/workbench/workbench.js x3|this._editContextEpoch
 # 0025's rows: a composition that typed nothing arms no quick suggestion and
 # checks no trigger character, and on Android a touch outside the editor ends
 # the session. Property names, as for 0024, each 0 times in the shipped
@@ -320,7 +352,9 @@
 # Code Action list; without the compare it closed at every layout change again.
 0028 code action list at a height change|out/vs/code/browser/workbench/workbench.js x3|this._editorLayoutWidth
 # 0029's row: the private method that decides a commit is a paste, defined once
-# and called once from _onType, so `_isPastedByInputMethod` twice. Methods keep
+# and called once from _onType, so `_isPastedByInputMethod` twice. 0049 calls it
+# once more, which makes three in the bundle, and the row is met only with one
+# of 0029's own two in place. Methods keep
 # their names in this bundle as _onType and _getNewEditContextState do, and the
 # name is 0 times in the shipped 1.139.1 workbench.js. Without it a keyboard's
 # paste is typed a character at a time again: indented at every line break and,
@@ -336,14 +370,17 @@
 # 1.139.1 workbench.js, so a match means the patch arrived. It cannot tell a patch
 # that kept the id and dropped the prompt; the manifest hash covers an edited patch.
 0031 open folder offers the system picker|out/vs/code/browser/workbench/workbench.js|vscodroid.openFolderFromDevice
+0031 open folder starts in projects, not in a device copy|out/vs/code/browser/workbench/workbench.js|saf-mirrors(
 
 # 0032's pattern is the name of the constant it adds. Member names survive the bundler
 # (0029 relies on the same), and the literal is 0 times in the shipped 1.139.1 workbench.js.
 0032 settings list and modal shrink to a phone|out/vs/code/browser/workbench/workbench.js x3|LIST_MIN_WIDTH
 
-# 0033's pattern is the name of the flag it adds. Member names survive the bundler (0029 and
-# 0032 rely on the same), and the literal is 0 times in the shipped 1.139.1 workbench.js.
-0033 short window hides title and status bar|out/vs/code/browser/workbench/workbench.js x3|shortWindow
+# 0033's pattern is the flag it adds, read where the title bar and the status bar decide whether
+# they show. Member names survive the bundler (0029 and 0032 rely on the same), and the literal is
+# 0 times in the shipped 1.139.1 workbench.js. Not the bare name: 0034 reads the flag four times,
+# which met a count of it with every one of 0033's own gone.
+0033 short window hides title and status bar|out/vs/code/browser/workbench/workbench.js x2|!this.shortWindow) &&
 
 # 0034's pattern is the name of the flag it adds. Member names survive the bundler (0029, 0032 and
 # 0033 rely on the same), and the literal is 0 times in the shipped 1.139.1 workbench.js.
@@ -351,6 +388,8 @@
 
 # The same patch's second flag, the height a panel that stayed in a short window had before it.
 0034 short window panel height is remembered|out/vs/code/browser/workbench/workbench.js x10|panelHeightBeforeShort
+# 0038 rewrote the three lines of 0035 that name claimWorkspacePaths, so the first row is met by
+# 0038's text and fails only when the final source stops claiming. The other two are 0035's own.
 0035 mirror usage acknowledgement|out/vs/code/browser/workbench/workbench.js|claimWorkspacePaths
 0035 initial claim caught|out/vs/code/browser/workbench/workbench.js|Could not claim initial workspace paths
 0035 update claim caught|out/vs/code/browser/workbench/workbench.js|.uri)).catch(
@@ -364,3 +403,68 @@
 0042 workspace folders list check|out/vs/code/browser/workbench/workbench.js x2|Array.isArray(this.workspaceConfiguration.getFolders())
 0042 workspace folders kept on reload|out/vs/code/browser/workbench/workbench.js|this.workspace.configuration, this.uriIdentityService.extUri) : this.workspace.folders
 0043 regular-file check in serveFile|out/server-main.js|Not a regular file:
+0044 gesture target inside a shadow root|out/vs/code/browser/workbench/workbench.js|composedPath()[0]
+0045 color picker opened by a swatch tap|out/vs/code/browser/workbench/workbench.js|closest(".colorpicker-color-decoration")
+# 0049 rows: multi-cursor composing and unchanged-word skipping in _isSelectionOnly
+# (consolidated from the former 0048 patch that 0049 replaced in full).
+0049 unchanged input, a moved selection with one cursor only|out/vs/code/browser/workbench/workbench.js|getCursorStates().length===1
+0049 same text at every cursor|out/vs/code/browser/workbench/workbench.js|this._cursorsHoldSameText(
+0049 several cursors|out/vs/code/browser/workbench/workbench.js|getCursorStates().length>1
+0049 buffer held while cursors go|out/vs/code/browser/workbench/workbench.js|this._dismissingCursors
+0049 primary kept when the others go|out/vs/code/browser/workbench/workbench.js|[this._context.viewModel.getPrimaryCursorState()]
+# 0050 rows for the stack. Each pattern is a member or call that the patch adds to nativeEditContext.ts. Member names are properties, which minification keeps, and each pattern
+# is found in what the patch itself adds. The comment above a row says what that row pins.
+
+# The test that an update's text is already held in a stretch of the buffer that contains or touches the caret, which is what a stale write of a remembered word is.
+0050 text touching the caret|out/vs/code/browser/workbench/workbench.js|this._textTouchesCaret(
+# The exemption of a rewrite of the same length, of the range that ends at the caret, in a composition that has typed, which a keyboard in step sends.
+0050 typed composition exempt|out/vs/code/browser/workbench/workbench.js|this._isInStepRewrite(
+# The read of the flag that says whether the open composition has typed anything since it started.
+0050 composition typed flag read|out/vs/code/browser/workbench/workbench.js|this._compositionTyped&&
+# The count of forced restarts incremented when a forced restart runs.
+0050 forced restart counted|out/vs/code/browser/workbench/workbench.js|this._refusalRestarts++
+# The test for a reopened word written back short: the part of the range before the caret is written over the whole range, with the caret inside it, so the tail after the caret is dropped.
+0050 tail drop on reopen|out/vs/code/browser/workbench/workbench.js|this._isTailDropOnReopen(
+# The bound on forced restarts: after six without a change of text an update is no longer refused.
+0050 bound on forced restarts|out/vs/code/browser/workbench/workbench.js|this._refusalRestarts<6
+# The call that follows an edit the editor applied: it marks the composition as typed and starts the restart count again.
+0050 flag and count after an applied edit|out/vs/code/browser/workbench/workbench.js|this._afterAppliedEdit(
+# The test for one letter written over a reopened word of more than one unit.
+0050 one unit written over a reopened word|out/vs/code/browser/workbench/workbench.js|this._isOneUnitOverWord(
+0050 letter over the last letter of a reopened word|out/vs/code/browser/workbench/workbench.js|this._isLetterOverLastLetter(
+0050 earlier word grown by the letter|out/vs/code/browser/workbench/workbench.js|this._isGrowthOfEarlierWord(
+0050 stale letter typed at the caret|out/vs/code/browser/workbench/workbench.js|this._typeStaleLetter(
+# The range of the last stale letter typed at the caret, kept with the version of the model and the caret the letter left, so that the next letter sent over it is typed at the caret too.
+0050 range of a stale letter kept for the next letter|out/vs/code/browser/workbench/workbench.js|this._staleLetterRange
+# The primary selection the letter left, kept with that range: while the caret is anywhere else, the same offsets can name another word or another line, and the range is not read.
+0050 range of a stale letter kept with the caret the letter left|out/vs/code/browser/workbench/workbench.js|selection: this._primarySelection, start:
+# A Backspace on a word of two letters writes the first letter over both: a deletion, passed by the test of one unit over a word and not taken for the next letter over the range of a stale letter, by the text the range held when that letter was typed or the text it holds now.
+0050 Backspace on two letters, where both tests read it|out/vs/code/browser/workbench/workbench.js x2|.text).length + 1 &&
+# The test for a keyboard taking back a correction the editor applied for it, which has the shape of a stale letter and is not one.
+0050 correction taken back|out/vs/code/browser/workbench/workbench.js|this._takesBackReplacement(
+# The letter over the last letter is told from the one it replaces by its base letter: the letter without the accents that NFD takes off, case aside, judged only when it is basic Latin.
+0050 base letters without their accents|out/vs/code/browser/workbench/workbench.js|.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+# The restart count is kept for one version of the model and starts again when the model changes.
+0050 restart count belongs to a version of the model|out/vs/code/browser/workbench/workbench.js|this._refusalRestartsVersion
+# The wait that ends the restart count: the time of the last counted restart, compared when the next update is judged.
+0050 restart count ends after a wait|out/vs/code/browser/workbench/workbench.js|performance.now() - this._refusalRestartsAt
+# The letter test: one letter or digit of an alphabet, counted in code points.
+0050 one letter of an alphabet|out/vs/code/browser/workbench/workbench.js|this._isOneLetter(
+# The test for an update that replaces text with a text that is not the range's own and asks for the caret to stay where it was, which is not the end of what it writes, with nothing typed in the composition.
+0050 untyped write keeping the caret|out/vs/code/browser/workbench/workbench.js|this._isUntypedWriteKeepingCaret(
+# The test for an update that inserts text at the caret, in a composition that has typed nothing, and asks for the caret to stay where it was, which is before the text it inserts.
+0050 untyped insertion keeping the caret|out/vs/code/browser/workbench/workbench.js|this._isUntypedInsertKeepingCaret(
+# The test for an update that replaces the text that ends at the caret, in a composition that has typed, and asks for the caret to stay where it was, which is not the end of what it writes.
+0050 typed write keeping the caret|out/vs/code/browser/workbench/workbench.js|this._isTypedWriteKeepingCaret(
+
+# The guard: an update whose range ends beyond the end of the buffer names text that the buffer does not hold, and is refused in any composition state.
+0050 range beyond the buffer refused|out/vs/code/browser/workbench/workbench.js|this._isBeyondBuffer(
+# Past the bound an update is passed with its range clamped to the end of the buffer, so no unit that the buffer does not hold is replaced.
+0050 update clamped to the buffer|out/vs/code/browser/workbench/workbench.js|updateRangeEnd:this._previousEditContextText.length,selectionStart:
+0052 suggest list tap bounds|out/vs/code/browser/workbench/workbench.js|this._onListTap(
+# The call that refilters an open suggestion list on a content change while a composition is open, on Android.
+0053 suggest refilter while composing|out/vs/code/browser/workbench/workbench.js|this._refilterWhileComposing()
+# The call in the cursor listener that follows a caret typing moved while a keyboard composes a word.
+0054 suggest while a keyboard composes|out/vs/code/browser/workbench/workbench.js|this._typedWhileComposing && this._composesTypedLetters()
+# Wildcard 127.0.0.1 ports removed from webWorkerExtensionHostIframe.html connect-src.
+0055 webworker iframe connect-src|out/vs/workbench/services/extensions/worker/webWorkerExtensionHostIframe.html|connect-src 'self' https: wss: http://localhost:* ws://localhost:*;

@@ -227,23 +227,46 @@ else
     exit 1
 fi
 
+# scp
+SCP_BIN="extracted/openssh/data/data/com.termux/files/usr/bin/scp"
+if [ -f "$SCP_BIN" ]; then
+    cp "$SCP_BIN" "$JNILIBS_DIR/libscp.so"
+    echo "  libscp.so ($(du -sh "$JNILIBS_DIR/libscp.so" | cut -f1))"
+else
+    echo "  ERROR: scp binary not found at $SCP_BIN"
+    find "extracted/openssh" -name "scp" -type f 2>/dev/null || true
+    exit 1
+fi
+
+# sftp
+SFTP_BIN="extracted/openssh/data/data/com.termux/files/usr/bin/sftp"
+if [ -f "$SFTP_BIN" ]; then
+    cp "$SFTP_BIN" "$JNILIBS_DIR/libsftp.so"
+    echo "  libsftp.so ($(du -sh "$JNILIBS_DIR/libsftp.so" | cut -f1))"
+else
+    echo "  ERROR: sftp binary not found at $SFTP_BIN"
+    find "extracted/openssh" -name "sftp" -type f 2>/dev/null || true
+    exit 1
+fi
+
 # --- Step 4b: Point the compiled-in default shell at one this app can run ---
 #
-# Termux builds these for its own prefix, so each of the five carries
+# Termux builds these for its own prefix, so each of the six carries
 # /data/data/com.termux/files/usr/bin/sh as a compiled-in constant. That
 # directory belongs to another application and this one cannot reach it, so
 # every make recipe line, every git hook, `!` alias, clean/smudge filter and
-# pager, and ssh's ProxyCommand run a shell that is not there. $SHELL does not
-# rescue them: make ignores it by design and git does not consult it for
-# run-command at all.
+# pager, ssh's ProxyCommand and sftp's `!` local shell escape run a shell that
+# is not there. $SHELL does not rescue them: make ignores it by design and git
+# does not consult it for run-command at all.
 #
 # Before step 8's ELF gate, so what that gate examines is what ships. The
 # rewrite is length-preserving and fails closed: if a package changes where its
 # default shell comes from and the string stops matching, the build stops here
 # rather than shipping a binary whose shell nobody has established.
 #
-# Not libbash.so and not libssh-keygen.so: neither carries the path, and handing
-# them to the script would fail for the right reason at the wrong file.
+# Not libbash.so, libssh-keygen.so, or libscp.so: none of them carries the
+# path, and handing them to the script would fail for the right reason at the
+# wrong file.
 echo ""
 echo "Pointing compiled-in default shells at /system/bin/sh..."
 python3 "$SCRIPT_DIR/patch-default-shell.py" \
@@ -251,16 +274,33 @@ python3 "$SCRIPT_DIR/patch-default-shell.py" \
     "$JNILIBS_DIR/libgit-remote-curl.so" \
     "$JNILIBS_DIR/libtmux.so" \
     "$JNILIBS_DIR/libmake.so" \
-    "$JNILIBS_DIR/libssh.so"
+    "$JNILIBS_DIR/libssh.so" \
+    "$JNILIBS_DIR/libsftp.so"
+
+# --- Step 4c: Point OpenSSH helper ssh program path at PATH lookup ---
+#
+# Termux compiles /data/data/com.termux/files/usr/bin/ssh (_PATH_SSH_PROGRAM)
+# into scp and sftp, which pass it to execvp(). Because that string contains
+# '/', execvp() skips PATH and fails with ENOENT on Android. Replacing it
+# in place with NUL-padded 'ssh' makes execvp() resolve usr/bin/ssh on PATH.
+echo ""
+echo "Pointing compiled-in ssh program paths at PATH lookup..."
+python3 "$SCRIPT_DIR/patch-ssh-program.py" \
+    "$JNILIBS_DIR/libscp.so" \
+    "$JNILIBS_DIR/libsftp.so"
 
 # --- Step 5: Place shared libraries in assets/usr/lib/ ---
 echo ""
 echo "Placing shared libraries in assets/usr/lib/..."
 # Clean previous libs (avoids stale versioned files from earlier runs).
 #
-# Only the ones this script places. `usr/lib` has two owners: the Termux
-# libraries below, and the glibc compatibility shim that build-glibc-shim.sh
-# writes there. A blanket `*.so*` swept the shim away as well, and nothing
+# Every library there but the glibc compatibility shim's. `usr/lib` has more
+# owners than this script: the shim, which build-glibc-shim.sh writes;
+# libpython and its libraries, from download-python.sh; libtermux-exec.so, from
+# build-termux-exec.sh; and libselfexe.so, from build-selfexe-shim.sh. The last
+# three go with this script's own stale versions and are written again by their
+# scripts, which build-all.sh and both workflows run after this one. The shim is
+# kept, because a blanket `*.so*` swept it away as well, and nothing
 # rebuilt it or noticed it was gone -- the sweep at the end of this script runs
 # after the wipe, so it examines only what this script just wrote, and absence is
 # invisible to it. What that costs is every addon that names a glibc soname
@@ -345,6 +385,31 @@ for pkg in "${LIB_PACKAGES[@]}"; do
         fi
     done
 done
+
+# --- Step 5b: Place OpenSSL's legacy provider ---
+# The one part of OpenSSL that libcrypto loads from a directory at run time
+# instead of something linking it: RC2, RC4, single DES, Blowfish and the other
+# algorithms OpenSSL 3 moved out of its default provider. Nothing in the app
+# asks for it. Python's cryptography package does when it is imported, and warns
+# on every import when the module is missing, and a PKCS#12 file written by an
+# older tool cannot be read without it. libcrypto's compiled-in directory for
+# modules is another app's, so Environment.buildProcessEnvironment names this
+# one through OPENSSL_MODULES.
+echo ""
+echo "Placing OpenSSL's legacy provider in assets/usr/lib/ossl-modules/..."
+OSSL_MODULES_SRC="extracted/openssl/data/data/com.termux/files/usr/lib/ossl-modules"
+OSSL_MODULES_DST="$ASSETS_DIR/usr/lib/ossl-modules"
+rm -rf "$OSSL_MODULES_DST"
+if [ ! -f "$OSSL_MODULES_SRC/legacy.so" ]; then
+    # Fatal for the reason a missing library is: the environment would name a
+    # directory with nothing in it, and the first thing to ask for the provider
+    # would fail on a device.
+    echo "  ERROR: legacy.so not found in openssl (looked in $OSSL_MODULES_SRC)" >&2
+    exit 1
+fi
+mkdir -p "$OSSL_MODULES_DST"
+cp "$OSSL_MODULES_SRC/legacy.so" "$OSSL_MODULES_DST/legacy.so"
+echo "  ossl-modules/legacy.so ($(du -sh "$OSSL_MODULES_DST/legacy.so" | cut -f1))"
 
 # --- Step 6: Place git-core helpers ---
 echo ""
@@ -483,19 +548,10 @@ for file in "$GIT_CORE_SRC"/*; do
             # daemon, git http-backend, git imap-send, scalar and the rest) that
             # fail either way. Only the message changes.
             #
-            # Size is what makes the rule stop here, not reachability, and the
-            # branch above is not a claim that what it copies works. Everything
-            # git EXECS is equally dead, shell script or ELF: the eleven with a
-            # shebang (git-submodule, git-subtree, git-mergetool,
-            # git-filter-branch and the rest) fail exactly as the measurement
-            # above shows. What survives the same policy is what a shell SOURCES
-            # rather than execs, because sourcing is a read: git-sh-setup,
-            # git-sh-i18n and git-mergetool--lib. Those three are the reason the
-            # text is kept, and the eleven ride along because all fourteen
-            # together are 132 KiB against the 15.05 MiB dropped here. Making
-            # the exec'd ones work is a different change: setupGitCore would
-            # have to symlink each into nativeLibraryDir and libexec-trampoline
-            # would need a row per name.
+            # Shell commands kept above are launched through the system shell by
+            # ToolchainManager's execution table. Their three sourced libraries
+            # (git-sh-setup, git-sh-i18n and git-mergetool--lib) remain ordinary
+            # text. That route does not make these standalone ELF helpers runnable.
             echo "  Skipping unexecutable helper: $name"
             COPIED=$((COPIED - 1))
         fi
@@ -636,7 +692,7 @@ echo "=== Verifying placed binaries ==="
 # verifying earlier would be verifying a directory still being built.
 
 JNILIBS_BINARIES=(libbash.so libgit.so libgit-remote-curl.so libtmux.so libmake.so
-                  libssh.so libssh-keygen.so)
+                  libssh.so libssh-keygen.so libscp.so libsftp.so)
 
 verify_failures=0
 verify_checked=0
@@ -664,6 +720,8 @@ done
 for lib in "$ASSETS_DIR/usr/lib"/*.so*; do
     [ -f "$lib" ] && verify_object "$lib"
 done
+
+verify_object "$OSSL_MODULES_DST/legacy.so"
 
 for helper in "$GIT_CORE_DST"/*; do
     [ -f "$helper" ] && is_elf "$helper" && verify_object "$helper"

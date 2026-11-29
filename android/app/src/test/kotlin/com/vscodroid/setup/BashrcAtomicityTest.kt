@@ -683,6 +683,179 @@ __vscodroid_pip_note() {
         assertTrue(written.contains(currentMarker), "the rewritten file has no prompt block")
     }
 
+    /**
+     * A `.bashrc` a person keeps in a repository and links into the home directory is written through,
+     * so it stays a link and the repository's file is the one that gets the block.
+     */
+    @Test
+    fun `a bashrc that is a link keeps being a link when a block is added to it`() {
+        val theirs = File(filesDir, "dotfiles/.bashrc").apply {
+            parentFile.mkdirs()
+            writeText("# my own shell setup\nalias g='git'\n")
+        }
+        bashrc.delete()
+        Files.createSymbolicLink(bashrc.toPath(), theirs.toPath())
+        File(filesDir, "usr/lib/node_modules/npm/bin/npm-cli.js").apply { parentFile.mkdirs(); writeText("") }
+
+        FirstRunSetup(context).createNpmWrappers()
+
+        assertTrue(Files.isSymbolicLink(bashrc.toPath()), "the link was replaced by a copy")
+        assertTrue(theirs.readText().startsWith("# my own shell setup\nalias g='git'\n"), "their text did not survive")
+        assertTrue(theirs.readText().contains("npm()"), "the block went somewhere the shell does not read")
+    }
+
+    @Test
+    fun `every writer of the bashrc writes through a link`() {
+        val source = listOf(
+            "src/main/kotlin/com/vscodroid/setup/FirstRunSetup.kt",
+            "src/main/kotlin/com/vscodroid/setup/FirstRunShellConfig.kt",
+        ).joinToString("\n") { com.vscodroid.SourceScan.read(it) }
+        val writers = Regex("""writeAtomically\(bashrc\b""").findAll(source).count()
+        val through = Regex("""writeAtomically\(bashrc, throughLink = true\)""").findAll(source).count()
+
+        assertTrue(writers > 0 && writers == through) {
+            "$writers writers of the bashrc, $through of them write through a link"
+        }
+    }
+
+    /**
+     * A `.npmrc` that is a link is the person's file kept elsewhere, and the two lines are this device's
+     * alone: written through the link they landed in a file other machines may read, where a bash under
+     * this install's library directory does not exist and the platform is not android.
+     */
+    @Test
+    fun `an npmrc that is a link is left as it is and the lines the app owns go to npm's global file`() {
+        val theirs = File(filesDir, "dotfiles/.npmrc").apply {
+            parentFile.mkdirs()
+            writeText("registry=https://registry.example/\n")
+        }
+        val npmrc = File(filesDir, "home/.npmrc")
+        npmrc.delete()
+        Files.createSymbolicLink(npmrc.toPath(), theirs.toPath())
+        File(filesDir, "usr/lib/node_modules/npm/bin/npm-cli.js").apply { parentFile.mkdirs(); writeText("") }
+
+        FirstRunSetup(context).createNpmWrappers()
+
+        assertTrue(Files.isSymbolicLink(npmrc.toPath()), "the link was replaced by a copy")
+        assertEquals("registry=https://registry.example/\n", theirs.readText(), "the person's file was written to")
+        assertTrue(
+            Regex("""^script-shell=\S*libbash\.so\nos=android\n$""").matches(File(filesDir, "usr/etc/npmrc").readText()),
+            "the lines the app owns are not in the file npm reads for every user of this prefix",
+        )
+    }
+
+    /**
+     * The linked file can hold the app's own lines: written into `~/.npmrc` before the person moved
+     * it into a repository and linked it back. npm reads a user file before the global one, so a
+     * script shell left there from before an update named a bash that is gone, and every npm
+     * script failed. They are taken out, through the link, and only they.
+     */
+    @Test
+    fun `the lines the app wrote into a file that is now linked are taken out of it`() {
+        val theirs = File(filesDir, "dotfiles/.npmrc").apply {
+            parentFile.mkdirs()
+            writeText(
+                "script-shell=/data/app/~~old==/com.vscodroid-old==/lib/arm64/libbash.so\nos=android\n" +
+                    "registry=https://registry.example/\r\nos[]=linux\n//registry.example/:_authToken=abc\n",
+            )
+        }
+        val npmrc = File(filesDir, "home/.npmrc")
+        npmrc.delete()
+        Files.createSymbolicLink(npmrc.toPath(), theirs.toPath())
+        File(filesDir, "usr/lib/node_modules/npm/bin/npm-cli.js").apply { parentFile.mkdirs(); writeText("") }
+
+        FirstRunSetup(context).createNpmWrappers()
+
+        assertTrue(Files.isSymbolicLink(npmrc.toPath()), "the link was replaced by a copy")
+        assertEquals(
+            "registry=https://registry.example/\r\n//registry.example/:_authToken=abc\n", theirs.readText(),
+            "the app's lines stayed in the linked file, or a line of the person's went with them",
+        )
+        assertTrue(File(filesDir, "usr/etc/npmrc").readText().startsWith("script-shell="), "npm is left with no script shell")
+    }
+
+    /** A script shell and a platform the person set are theirs, in whatever file: they stay and still override. */
+    @Test
+    fun `a script shell and an os the person set in the linked file stay`() {
+        val own = "script-shell=/bin/zsh\nos=linux\nscript-shell = /opt/libbash.so.bak\n"
+        val theirs = File(filesDir, "dotfiles/.npmrc").apply { parentFile.mkdirs(); writeText(own) }
+        val npmrc = File(filesDir, "home/.npmrc")
+        npmrc.delete()
+        Files.createSymbolicLink(npmrc.toPath(), theirs.toPath())
+        File(filesDir, "usr/lib/node_modules/npm/bin/npm-cli.js").apply { parentFile.mkdirs(); writeText("") }
+
+        FirstRunSetup(context).createNpmWrappers()
+
+        assertEquals(own, theirs.readText(), "a line the person set was taken for one of the app's")
+    }
+
+    /** The lines leave the linked file only once npm's global file holds them. */
+    @Test
+    fun `the linked file keeps the app's lines while the global file cannot be written`() {
+        val held = "script-shell=/data/app/x/lib/arm64/libbash.so\nos=android\n"
+        val theirs = File(filesDir, "dotfiles/.npmrc").apply { parentFile.mkdirs(); writeText(held) }
+        val npmrc = File(filesDir, "home/.npmrc")
+        npmrc.delete()
+        Files.createSymbolicLink(npmrc.toPath(), theirs.toPath())
+        File(filesDir, "usr/lib/node_modules/npm/bin/npm-cli.js").apply { parentFile.mkdirs(); writeText("") }
+        val blocker = blockAtomicWritesTo(File(filesDir, "usr/etc/npmrc").apply { parentFile.mkdirs() })
+
+        FirstRunSetup(context).createNpmWrappers()
+        blocker.close()
+
+        assertEquals(held, theirs.readText(), "npm was left with no script shell in either file")
+    }
+
+    /** What `npm config set -g` wrote into the global file is carried through, like the person's own file. */
+    @Test
+    fun `the global file keeps what npm wrote there`() {
+        val theirs = File(filesDir, "dotfiles/.npmrc").apply { parentFile.mkdirs(); writeText("") }
+        val npmrc = File(filesDir, "home/.npmrc")
+        npmrc.delete()
+        Files.createSymbolicLink(npmrc.toPath(), theirs.toPath())
+        val global = File(filesDir, "usr/etc/npmrc").apply { parentFile.mkdirs(); writeText("fund=false\n") }
+        File(filesDir, "usr/lib/node_modules/npm/bin/npm-cli.js").apply { parentFile.mkdirs(); writeText("") }
+
+        FirstRunSetup(context).createNpmWrappers()
+
+        assertTrue(global.readText().startsWith("script-shell="), "the lines the app owns are not first")
+        assertTrue(global.readText().endsWith("\nfund=false\n"), "a line npm wrote was dropped: ${global.readText()}")
+    }
+
+    /** The global file is found by npm through NPM_CONFIG_PREFIX, so the two have to name one directory. */
+    @Test
+    fun `the global file is under the prefix npm is given`() {
+        val environment = com.vscodroid.SourceScan.read("src/main/kotlin/com/vscodroid/util/Environment.kt")
+        val setup = listOf(
+            "src/main/kotlin/com/vscodroid/setup/FirstRunSetup.kt",
+            "src/main/kotlin/com/vscodroid/setup/FirstRunShellConfig.kt",
+        ).joinToString("\n") { com.vscodroid.SourceScan.read(it) }
+
+        assertTrue(environment.contains("\"NPM_CONFIG_PREFIX\" to \"\$filesDir/usr\""), "npm's prefix moved")
+        assertTrue(setup.contains("File(context.filesDir, \"usr/etc/npmrc\")"), "the global file moved")
+    }
+
+    /**
+     * Every name the source gives the machine settings file, not only `settingsFile`: the move from the legacy path
+     * calls it `current`, and a count by one name passed while that writer replaced the link.
+     */
+    @Test
+    fun `every writer of the settings writes through a link`() {
+        val source = listOf(
+            "src/main/kotlin/com/vscodroid/setup/FirstRunSetup.kt",
+            "src/main/kotlin/com/vscodroid/setup/FirstRunShellConfig.kt",
+            "src/main/kotlin/com/vscodroid/setup/SetupSettingsMigrator.kt",
+        ).joinToString("\n") { com.vscodroid.SourceScan.read(it) }
+        val names = Regex("""val (\w+) = File\(Environment\.getMachineSettingsPath\(context\)\)""")
+            .findAll(source).map { it.groupValues[1] }.toSet()
+        val writers = names.sumOf { Regex("""writeAtomically\($it\b""").findAll(source).count() }
+        val through = names.sumOf { Regex("""writeAtomically\($it, throughLink = true\)""").findAll(source).count() }
+
+        assertTrue("settingsFile" in names && writers > 0 && writers == through) {
+            "$writers writers of the settings under $names, $through of them write through a link"
+        }
+    }
+
     @Test
     fun `a bashrc cut off after our header is cleared and written again`() {
         // The other shape an interrupted write leaves: our first line, and then

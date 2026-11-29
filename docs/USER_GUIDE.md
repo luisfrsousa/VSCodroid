@@ -24,9 +24,9 @@ A practical guide to using VSCodroid, the full VS Code IDE running natively on y
 
 ### What Happens on First Open
 
-1. **Install**. Download from the [Play Store](https://play.google.com/store/apps/details?id=com.vscodroid) or [GitHub Releases](https://github.com/rmyndharis/VSCodroid/releases). The core download is roughly 270 MB, and you need about 800 MB free for the extraction that follows.
-2. **Binary extraction**. On first launch, VSCodroid extracts bundled tools (Node.js, Python, Git, Bash, and others) to internal storage. About 603 MB lands on disk, unpacked one file at a time behind a progress bar, so allow minutes rather than seconds on a slower device. The ~800 MB above is that payload plus the working room setup insists on before it will start. It happens on the first launch and again after every app update or reinstall, because extraction follows the installed package's version and update timestamp rather than only what is already unpacked. An update needs far less free space than a fresh install (the app credits what it already holds, so roughly 230 MB for a complete tree rather than 800 MB), but it does re-copy the files and it does take minutes. A first run that is interrupted and retried with the same installed package is the one case that does not start over: files already the right size are left alone.
-3. **Language Picker**. A prompt asks "What do you code in?" with options for Ruby, Java and C/C++. It comes back at each launch until you answer it with Continue or Skip, and your answer is not final: touch and hold the app icon and pick **Manage toolchains** to add or remove them later. Whatever you select downloads there on the setup screen, one at a time; a download that fails is skipped and the rest continue. Skip goes straight to the editor.
+1. **Install**. Download from the [Play Store](https://play.google.com/store/apps/details?id=com.vscodroid) or [GitHub Releases](https://github.com/rmyndharis/VSCodroid/releases). The core download is roughly 210 MB (the APK on GitHub Releases is 217 MB), and you need about 800 MB free for the extraction that follows.
+2. **Binary extraction**. On first launch, VSCodroid extracts bundled tools (Node.js, Python, Git, Bash, and others) to internal storage. About 603 MB of files are unpacked, one file at a time behind a progress bar, so allow minutes rather than seconds on a slower device. They occupy more than that on disk, because the filesystem allocates every file and directory in whole blocks, and setup counts that allocation and adds a small margin: the ~800 MB above is what it insists on having free before it will start. It happens on the first launch and again after every app update or reinstall, because extraction follows the installed package's version and update timestamp rather than only what is already unpacked. An update needs far less free space than a fresh install (the app credits what it already holds, so roughly 230 MB for a complete tree rather than 800 MB), but it does re-copy the files and it does take minutes. A first run that is interrupted and retried with the same installed package is the one case that does not start over: files already the right size are left alone.
+3. **Language Picker**. A prompt asks "What do you code in?" with options for Ruby, Java and C/C++. It comes back at each launch until you answer it with Continue or Skip (a Continue that chose something counts once its downloads have ended, so if the app ends before they finish, the picker comes back at the next launch), and your answer is not final: touch and hold the app icon and pick **Manage toolchains** to add or remove them later. Whatever you select downloads there on the setup screen, one at a time; a download that fails is skipped and the rest continue. Skip goes straight to the editor.
 4. **Ready**. The VS Code editor loads with terminal, file explorer, and all bundled tools available immediately.
 
 ### Default File Locations
@@ -34,7 +34,9 @@ A practical guide to using VSCodroid, the full VS Code IDE running natively on y
 | Item | Path |
 |------|------|
 | Projects folder | `~/projects/` |
-| Settings and data | `~/.vscodroid/` |
+| Extensions and editor data | `~/.vscodroid/` |
+| Settings on the **Remote** tab of Settings | `~/.vscodroid/data/Machine/settings.json` |
+| Settings and keybindings on the **User** tab | Inside the WebView's storage, not a file |
 | SSH keys | `~/.ssh/` |
 
 All files are stored in the app's private sandbox. No root access is required.
@@ -56,6 +58,8 @@ VSCodroid is VS Code. If you have used VS Code on desktop, everything works the 
   another app saved in them. Such a folder opens with its subfolders and none of
   those files; the editor then says so in a dialog, once per folder each time its
   server starts rather than on every reload, and offers the route below.
+  Android 10 is stricter and denies the listing outright, so there the dialog
+  says the folder does not exist and offers to create it: use the route below.
 - For a folder anywhere else on the device, choose **On the device** in that
   question, or run **VSCodroid: Open Folder from Device**: tap the remote
   indicator at the left end of the status bar, tap the button in the empty
@@ -65,20 +69,24 @@ VSCodroid is VS Code. If you have used VS Code on desktop, everything works the 
   grants access one folder at a time, and not to the top of the storage or of an
   SD card, nor to the Download or Android folder itself, so pick a folder inside
   those. Nothing in `Android/data`, `Android/obb` or `Android/sandbox` can be
-  granted, since Android keeps each app's folder there to that app. A USB drive
+  granted, since Android keeps each app's folder there to that app. Android 10
+  is the exception: its picker also offers the top of the storage and the
+  Download folder. Pick a project folder there as well, because the folder you
+  grant is copied into the app. A USB drive
   can be granted whole. **VSCodroid: Open Recent Folder**, in the same menu,
   lists the folders you have granted, with **Browse device...** at the end to
   add another.
 - A device folder is edited as a copy inside the app. The copy is read from the
   device when you open the folder, and each save is written back to the device
-  as you make it. It leaves out files the device folder reports as over 50 MB,
+  as you make it. It leaves out files the device folder reports as over 50 MiB,
   and the directories `.git`, `node_modules`, `.gradle`, `.idea`, `venv`, `.env`
   and `__pycache__` are neither read in nor written back, so a git repository
   opened this way has no history here. Changes another app makes while the
   folder is open do not reach the editor until you open the folder again. If you
   save a file that another app changed since you opened the folder or last saved
   that file, the other app's version is normally kept beside yours as
-  `<name>.device-<time>`, in the editor and in the device folder. The check goes
+  `<name>.device-<time>`, in the editor and in the device folder (the name is
+  cut first when it is too long to take the suffix). The check goes
   beyond the time and size the device folder reports: before replacing an
   existing device file, VSCodroid reads its bytes and compares them with the
   version it last read or delivered. This also protects edits that keep the
@@ -92,7 +100,7 @@ VSCodroid is VS Code. If you have used VS Code on desktop, everything works the 
   next save of the file keeps the other app's beside it. If the device folder's
   version cannot be copied, as can happen in a network folder while it is
   offline even when no other app changed the file, or when the device folder
-  reports that version as over 50 MB, your save stays inside VSCodroid and a
+  reports that version as over 50 MiB, your save stays inside VSCodroid and a
   notice says so. While the folder is open VSCodroid tries the save again by
   itself, at least every five minutes, and it goes through, without a second
   notice, once that version can be read or copied. If the folder reports file
@@ -101,19 +109,22 @@ VSCodroid is VS Code. If you have used VS Code on desktop, everything works the 
   If it reports none, opening it again leaves both versions as they are, as
   above: VSCodroid goes on trying the save, and after VSCodroid restarts, your
   next save of the file sends it. Renaming the folder that holds the file, in
-  the editor, ends the trying: your next save of the file then keeps the other
-  app's version beside yours as a copy, as above, and where the folder reports
-  file times opening the folder tries the save too. In either kind of folder, an
-  open that finds that version reported as over 50 MB keeps saves of the file
-  inside VSCodroid until an open finds it smaller.
+  the editor, takes the save along: VSCodroid tries it at once under the new
+  name and, while that version still cannot be read or copied, goes on trying
+  it there. In either kind of folder, an open that finds that version reported
+  as over 50 MiB keeps saves of the file inside VSCodroid until an open finds it
+  smaller.
   When a file and a folder share a name, one on the device and one in the editor,
   for example after you delete a folder in the Explorer, which leaves it on the
   device, and make a file of the same name, the device's keeps the name and
-  yours is kept beside it as `<name>.local-<time>`, in the editor and in the
-  device folder, the next time you open the folder. Until then a notice says the
+  yours is kept beside it as `<name>.local-<time>` (the name is cut first when it
+  is too long to take the suffix), in the editor and in the device folder, the
+  next time you open the folder. Until then a notice says the
   file exists only inside VSCodroid. A file in the editor that you have not changed
   since VSCodroid copied it, where the device now holds a folder, is not kept: the
-  folder replaces it. If you open a folder again while a large
+  folder replaces it; one that VSCodroid cannot tell from such a copy is kept
+  beside the folder in the editor only, with a notice, until you save it again.
+  If you open a folder again while a large
   save to it is still being written, the open does not wait for it: it says
   the folder is still syncing, saving carries on, and your later saves wait up
   to two minutes and are sent after that one.
@@ -121,8 +132,10 @@ VSCodroid is VS Code. If you have used VS Code on desktop, everything works the 
   folder you closed a moment ago and the one you opened next. While one is
   still saving, a save in the other is held back and retried on its own, and a
   delete, a new file or a rename there waits up to ten seconds for the first
-  folder to finish. If that folder is still writing after that, it is refused
-  with a notice; repeat it once the first folder has finished.
+  folder to finish. If that folder is still writing after that, it is not done
+  and a notice says so: repeat a new file or a rename once the first folder has
+  finished, and delete a deleted file again after the next open of the folder,
+  which brings it back.
 - A file of a device folder that you delete in the editor is deleted in the
   device folder too, unless the device folder's version is one VSCodroid has not
   read: another app may have changed it since you opened the folder or last
@@ -132,11 +145,32 @@ VSCodroid is VS Code. If you have used VS Code on desktop, everything works the 
   the provider file. Such a file is kept in the device folder, and so is a folder holding
   it, or holding a file another app added since you opened the folder, that you
   delete from the terminal; a notice says so, and the file comes
-  back into the editor the next time you open the folder.
+  back into the editor the next time you open the folder. A file you delete in the
+  copy while the folder is closed is not deleted in the device folder: it is
+  copied in again the next time you open the folder.
 - If opening a folder cannot list it or one of its subdirectories, saves and
   deletes of existing device documents under that directory are held back.
   Your edits stay inside VSCodroid until you reopen the folder successfully
   and save again; the unread device version is kept.
+- A file that only VSCodroid's copy of a device folder holds, such as one made in
+  the terminal while the folder was closed, is put in the device folder the next
+  time you open it. Where VSCodroid cannot tell such a file from one deleted in
+  the device folder, it keeps the file inside VSCodroid rather than put a deleted
+  file back, and a notice names the file, or the first of them and how many.
+  That happens when its record of the folder is missing (for a file in a
+  subdirectory that opening cannot list, at the first opening that can), and while a folder
+  that has been empty at every opening still is, for a file older than the last
+  opening (as `unzip` or `cp -p` leave its time). It also happens once after
+  an update from VSCodroid 1.10.1 or earlier: when a folder is opened for the
+  first time since (or, if that opening cannot list the whole folder, the first
+  time it can), a file that exists only in VSCodroid's copy, that has not changed
+  since VSCodroid last opened the folder or last sent a save to it, and that the
+  device folder does not list is kept inside VSCodroid, not sent, because it may
+  be a document someone deleted on the device. A file whose save or creation in
+  the editor did not finish is sent. Save a kept file again in the editor to
+  send it. In a folder with more than about 2,000 subfolders (not counting
+  folders such as `.git` and `node_modules`, which stay inside VSCodroid), a
+  save in the subfolders furthest down is sent at the next opening, not at once.
 - Device-folder copies stay inside VSCodroid after their folder permission is
   removed. Use **VSCodroid: Manage Device Folder Storage** to see and remove them.
   Copies may contain files that never reached the device folder. Save anything
@@ -180,9 +214,14 @@ Common commands:
 ### Settings
 
 Open the Command Palette (**Ctrl+Shift+P**) and run `Preferences: Open Settings (UI)`.
-VSCodroid stores settings in `~/.vscodroid/`. Key defaults:
+Settings you change on the **User** tab, the one Settings opens on, are kept by
+the editor inside the WebView's storage, not in a file. The tab labelled **Remote
+[127.0.0.1:13337]** (the port can differ on your device) edits
+`~/.vscodroid/data/Machine/settings.json`, the file VSCodroid writes its own
+settings into. Key defaults:
 
 - Word wrap is on, in the editor and in the diff editor.
+- Enter accepts an editor suggestion only when it changes the text (`editor.acceptSuggestionOnEnter` is `smart`), so pressing Enter after a word already in the file starts a new line.
 - Git path is preconfigured to the bundled Git binary.
 - The terminal profile points to the bundled Bash.
 
@@ -391,8 +430,8 @@ python3 -m pip --version   # pip, bundled inside Python's site-packages
 git --version     # Git 2.x
 bash --version    # Bash 5.3.x
 tmux -V           # tmux 3.x
-make --version    # GNU Make 4.4.1
-ssh -V            # OpenSSH 10.x client
+make --version    # GNU Make 4.4.x
+ssh -V            # OpenSSH 10.x (ssh, scp, sftp, ssh-keygen)
 rg --version      # ripgrep (powers VS Code search)
 ```
 
@@ -421,7 +460,11 @@ A file open in the editor runs from the play button in the editor's title bar.
 Python files get it from the Python extension. JavaScript, TypeScript, Ruby,
 Java, C, C++ and `.sh` or `.bash` files get **VSCodroid: Run File**, which saves
 the file and runs it in a terminal named *VSCodroid Run*; the next run replaces
-that terminal. Header files and the other shells' scripts do not get it. Ruby, Java and C/C++ need their toolchain from the toolchains screen
+that terminal. Header files and the other shells' scripts do not get it. A
+TypeScript file runs as `node file.ts`, which only removes type annotations, so
+one with an `enum` or an import that leaves out the `.ts` extension stops with
+an error (see the TypeScript note under
+[What You Get For Each Language](#what-you-get-for-each-language)). Ruby, Java and C/C++ need their toolchain from the toolchains screen
 first, and the button offers it when it is missing. A C or C++ file is built
 into a temporary file and run, so a program of several files or one that needs
 build options still belongs in the terminal.
@@ -471,10 +514,22 @@ starts then reaches your files, so a `python3` task can run `./a.out` or a
 script by its path.
 
 What it does not reach is a program an extension starts on its own, without a
-terminal: an extension's own copy of Git, or a language server. Those still
-cannot start a file under the app's storage, which is why this guide keeps its
-`python3 -m` advice for that case. A terminal an extension opens carries it
-(measured with the JavaScript Debug Terminal on API 33 and 36 emulators,
+terminal: an extension's own copy of Git, or a language server. VSCodroid covers
+one kind of such start itself: a program built for Android, started by its full
+path with `spawn`, `execFile`, `spawnSync` or `execFileSync`, is handed to the
+system loader and given the terminal's program loader for whatever it starts in
+turn (see [Extensions That Bundle a Compiled
+Program](#extensions-that-bundle-a-compiled-program)). That has not been tried
+with an extension that depends on it, and it does not apply to a start that
+names, runs in or searches `~/.gemini` (see [Google
+Antigravity](#google-antigravity)). Anything else an extension starts from the
+app's storage still fails: a script with a `#!` line, a musl program, a program
+named without its full path (toolchain commands aside, see [Toolchains Must Be
+Started by Name](#toolchains-must-be-started-by-name)), and a start made through
+a shell, whose command gets no program loader, which is why this guide keeps
+its `python3 -m` advice for that case. Switching the terminal's program loader
+off, below, does not change these starts. A terminal an extension opens carries
+it (measured with the JavaScript Debug Terminal on API 33 and 36 emulators,
 2026-09-23), since the setting applies to every terminal the editor creates,
 unless the extension asks for a strict environment of its own.
 
@@ -534,7 +589,7 @@ storage** shows none of those files. So bring the file inside first:
    itself, which is where a browser usually saves, so first move the file into
    a folder of its own, such as a new one inside Download, with the phone's
    Files app. A device folder is copied into the app for as long as it is open,
-   so pick a folder holding little else. Files over 50 MB are not carried in at
+   so pick a folder holding little else. Files over 50 MiB are not carried in at
    all, so a very large VSIX has to arrive another way.
 3. Open a terminal (**Ctrl+\`**), which starts in that folder, and copy it
    across: `cp name.vsix ~/`.
@@ -575,6 +630,24 @@ Solarized Light and Tomorrow Night Blue. Switch with **Preferences: Color Theme*
 Palette, no download needed. Three file-icon themes ship too, Seti among them. Anything beyond
 these comes from the marketplace.
 
+### Choosing a Formatter
+
+**Format Document** uses the bundled Prettier, without asking, for CSS, SCSS, Less, HTML, Handlebars,
+JavaScript, TypeScript and their React variants, JSON, JSON with comments, Markdown, YAML, Docker
+Compose, GraphQL and Vue. Other languages use whichever formatter is installed for them.
+
+To use another formatter for one of those languages, choose it for that language: run **Format
+Document With...** in the Command Palette, then **Configure Default Formatter...**, and pick it.
+That writes a setting for the language of the open file, such as
+`"[javascript]": { "editor.defaultFormatter": "biomejs.biome" }`, and it wins over Prettier.
+
+A formatter set for every language at once (**Editor: Default Formatter** in Settings, with no
+language chosen) does not win for the languages listed above: the bundled choice is made per
+language, and the editor reads a per-language setting first. Set it per language as above.
+
+If you uninstall Prettier, do the same for those languages. Until then **Format Document** says the
+configured formatter is not available instead of falling back to the editor's built-in one.
+
 ### Recommended Extensions to Install
 
 | Extension | What It Does |
@@ -588,6 +661,8 @@ these comes from the marketplace.
 
 Extensions that use webview panels (such as theme configurators, documentation viewers, and AI assistants) render correctly in VSCodroid.
 
+Webviews cannot load files from your projects folder while a file or folder that holds sign-in secrets, such as `~/.npmrc`, `~/.config/git` or `~/.ssh`, is a link into it, also a link to a file that does not exist yet, which the first sign-in creates, because serving the folder would serve the secret with it; a Markdown preview there then shows no images. The same holds for a device folder. Open a folder inside it that does not hold the linked file, or keep that file outside the projects folder and the device folders.
+
 ### Jupyter Notebooks
 
 The Jupyter extension (`ms-toolsai.jupyter`) installs from the Extensions view like any other. It reaches a notebook kernel through a messaging add-on it carries only in builds for desktop systems, so VSCodroid supplies an Android build of that add-on.
@@ -597,6 +672,59 @@ Notebooks run in a Python virtual environment. Create one in the terminal with `
 If the extension offers to install `jupyter` and `notebook`, decline: that is a Jupyter server, whose dependencies cannot be built here and whose commands Android will not run from the app's storage.
 
 The Android build of that add-on is pointed at by `ZEROMQ_PREBUILD`, which every process VSCodroid starts inherits. A Node project of your own pinned to `zeromq` 5.x or 6.0.x picks it up too, which is what lets it load at all here. To run such a project against its own copy instead, clear the variable for that command: `ZEROMQ_PREBUILD= node app.js`.
+
+### Google Antigravity
+
+The Google Antigravity extension (`Google.google-antigravity` on Open VSX) installs from the Extensions view
+like any other. When it first starts it downloads its engine into `~/.gemini`. Once you have turned its
+engine on (below), VSCodroid starts that engine for the
+extension and lets the extension's panel show the page the engine serves, so the panel opens on the
+Antigravity welcome screen with **Continue with Google**.
+
+**The engine is off until you turn it on.** With the extension installed, VSCodroid shows a notice that
+says so and offers **Turn On and Reload**, or **Don't Show Again**, which keeps the notice away until the
+setting has been on once. The same switch is in Settings: search for `run engine` and
+tick **Vscodroid > Antigravity: Run Engine** (it is listed on the **Remote** tab), then run **Developer:
+Reload Window**. Until then VSCodroid holds back the extension's starts of what it keeps in `~/.gemini`,
+other than the engine's version check, including one written with the system loader in front of the
+program and a shell command that names both, and the extension's panel reads `Couldn't load this view`
+with a `spawn ... EACCES` error, which is the engine not being started. Only what a start spells out is
+seen: a program that is told what to run (a shell given a command with `-c`, an interpreter, `env` in
+front of the loader, or `fork` given the loader as its `execPath`), a name a shell command builds from a variable or a pattern, or a path that goes through
+a link and then back up with `..`, gets past it. The switch
+holds back what an extension starts in the usual way; it is no barrier against an extension that sets out to
+run the engine. If the box is ticked and the panel still shows that error, VSCodroid reads the setting as
+off in its settings file, which happens when the file has an error that VS Code works around, such as a
+missing comma, is larger than 1 MiB, or nests more than 64 levels deep; a notice then names the file to
+correct. Untick the setting and reload the window
+to turn the engine off again: an engine that is running is stopped then. The setting belongs to the phone
+it was turned on on: restoring VSCodroid from a backup, or moving it to a new phone, turns it off again.
+With the engine on, VSCodroid starts it only with the arguments the extension itself gives it, so an
+argument added through `antigravity.serverArgs`, which the settings of a folder you open can set, keeps
+the engine from starting, with the same error. A folder's settings can still add a directory the agent may
+use (`--add-dir`), as each folder of the workspace already does, so open only folders you trust. The reason
+for the switch is the third point below.
+
+What to know before using it:
+
+- **Signing in.** The panel asks you to sign in in the browser and paste the authorization code shown on the
+  callback page.
+- **How far it has been tried.** On an emulator the engine started, sign-in completed, and the agent answered a
+  message, created a file and ran commands. `python3`, `git` and `node` ran from those commands. A program stored
+  directly under the app's files directory, such as the engine itself, answered `Permission denied`: the engine
+  starts the agent's commands itself, and VSCodroid cannot route those through the system loader. The engine is
+  started without the terminal's program loader, as is anything an extension starts that names, runs in or
+  searches `~/.gemini`, so that loader does not start what such a start names there. Installed toolchains
+  were not tried.
+- **Other apps on the phone.** While it runs, the engine listens on a port of `127.0.0.1`, and any app that can
+  use the network can open that port. The page the engine serves there includes the key its calls require, so
+  such an app can read the signed-in account's name, email address and plan, and should be assumed able to make
+  the engine's other calls too. VSCodroid has found no way to make the engine listen on a private socket, as the
+  editor does, which is why the engine stays off until you turn it on. Turn it on, and sign in, only on a
+  phone whose installed apps you trust.
+- **Processes and memory.** The engine is one more process counted against Android's phantom process limit (see
+  [Android Phantom Process Limit](#android-phantom-process-limit)) while it runs, and the memory it holds comes
+  on top of the editor's own.
 
 ### What Is Not Available
 
@@ -630,6 +758,33 @@ cat ~/.ssh/id_ed25519.pub
 ```
 
 Paste it into your GitHub, GitLab, or Bitbucket account under Settings > SSH Keys.
+
+### Signing In to GitHub or GitLab (No Terminal)
+
+For `https` remotes you can skip SSH keys and tokens typed at prompts. Open the Command Palette
+(**Ctrl+Shift+P**) and run one of these:
+
+- **VSCodroid: Sign in to GitHub** uses the editor's GitHub sign-in in the browser, the same one
+  GitHub Copilot Chat uses.
+- **VSCodroid: Sign in to GitLab** asks for the server (`gitlab.com` or your own) and a personal
+  access token with the `api`, `read_repository` and `write_repository` scopes. **Create a token**
+  opens the token page with those scopes already ticked.
+- **VSCodroid: Clone from GitLab** lists your GitLab projects and clones the one you pick.
+  For GitHub, **Git: Clone** already offers your repositories once you are signed in.
+- **VSCodroid: Sign out of a Git account** removes a GitLab token. GitHub is signed out from the
+  Accounts menu, because the editor shares that session with Copilot Chat.
+
+- **VSCodroid: Choose Where Repositories Are Saved** picks the folder every clone goes into: on
+  the phone or tablet's own storage, or on an SD card when one is inserted. The folder is created
+  if needed, and since it is on shared storage, file managers and other apps see the files too.
+  You are asked once at the first start, and again before a clone if no folder is set yet. It
+  needs **All files access** (Android Settings > Apps > VSCodroid), which this build asks for on
+  first launch.
+
+Push, pull, fetch and clone then use the account, from Source Control and from `git` in the
+integrated terminal alike. If Git has no commit name and email yet, signing in offers to set them from
+the account, and opening a repository asks again. When the account keeps its email private (common on
+GitLab), you are asked to type them in. **VSCodroid: Set Commit Name and Email** changes them at any time.
 
 ### Configuring Git
 
@@ -687,12 +842,17 @@ Host myserver
     User deploy
 ```
 
-The terminal's `ssh` reads this file because `ssh` there is a shell function that adds
-`-F ~/.ssh/config`. The bundled OpenSSH looks for `~` in a place that does not exist on
-Android, so without the function it would miss the config, the default key and `known_hosts`,
-and print `Failed to add the host to the list of known hosts`. A `-F` you type yourself takes
-over, and `command ssh` runs the bare program. In a config, name any other key by its absolute
-path: run `echo ~/.ssh/work_key` and use what it prints.
+In the terminal, `ssh`, `scp`, and `sftp` read this file because each is a shell function
+that adds `-F ~/.ssh/config`. The bundled OpenSSH looks for `~` in a place that does not
+exist on Android, so without those functions it would miss the config, the default key and
+`known_hosts`, and print `Failed to add the host to the list of known hosts`. A `-F` you
+type yourself takes over, and `command ssh` (or `command scp`, `command sftp`) runs the
+bare program. In a config, name any other key by its absolute path: run
+`echo ~/.ssh/work_key` and use what it prints.
+
+git reads the same file. When `~/.ssh/config` cannot be read, for example because it is a link
+into a folder that is gone, git gives ssh the defaults above instead, so a clone, fetch or push
+with the default key still works.
 
 ### Connecting to a Server
 
@@ -707,11 +867,12 @@ For key authentication, generate a key as described above and append the output 
 `cat ~/.ssh/id_ed25519.pub` to `~/.ssh/authorized_keys` on the server. The first connection
 saves the server's host key in `~/.ssh/known_hosts`, and later ones check it.
 
-`scp` and `sftp` are not bundled. To copy one file, pipe it through `ssh`:
+`scp` and `sftp` are bundled for copying files and transferring directories:
 
 ```bash
-ssh myserver 'cat /path/on/server/file' > file
-ssh myserver 'cat > /path/on/server/file' < file
+scp file myserver:/path/on/server/
+scp myserver:/path/on/server/file .
+sftp myserver
 ```
 
 ### Editing Files on a Server
@@ -948,13 +1109,13 @@ Beyond the bundled tools (Node.js, Python, Git, Bash), VSCodroid offers addition
 | Language | Download Size | Installed Size | Includes |
 |----------|--------------|----------------|----------|
 | Ruby | 11 MB | 41 MB | ruby, gem, irb, bundler, rake, and the headers native gems build against |
-| Java 25 (OpenJDK) | 69 MB | 192 MB | java, javac, jar, jshell |
-| C/C++ (clang) | 80 MB | 280 MB | cc, c++, gcc, g++, clang, clang++, ld, ar, ranlib, nm, strip, objdump, objcopy, readelf, size, clangd (the language server), and the C and C++ headers |
-| Codex | 134 MB | 360 MB | codex, OpenAI's coding agent (see [Codex](#codex)); not a language, so the first-run picker does not offer it |
+| Java 25 (OpenJDK) | 70 MB | 192 MB | java, javac, jar, jshell |
+| C/C++ (clang) | 81 MB | 280 MB | cc, c++, gcc, g++, clang, clang++, ld, ar, ranlib, nm, strip, objdump, objcopy, readelf, size, clangd (the language server), and the C and C++ headers |
+| Codex | 153 MB | 395 MB | codex, OpenAI's coding agent (see [Codex](#codex)); not a language, so the first-run picker does not offer it |
 
 Codex is the largest. Installing a toolchain holds the unpacked copy and the
 installed copy at once, so the install asks for roughly twice the installed size free while
-it runs, which for this one is about 770 MB. Reinstalling or updating a toolchain that is
+it runs, which for this one is about 840 MB. Reinstalling or updating a toolchain that is
 already installed asks for less, about one installed size plus its largest file, because the
 copy replaces files that are already on the disk.
 
@@ -972,10 +1133,12 @@ beyond that differs a great deal, and this is the whole of it, so you can pick w
 | C and C++ | Compiles to a temporary file and runs it | clangd, through its extension (see [C and C++](#c-and-c)) | None | None: no CMake or Ninja; `make` works |
 
 **Java here is for compiling and running programs, not an IDE.** The Language
-Support for Java extension from Open VSX installs but cannot run: it starts its server by the
-JDK's full path, which Android refuses to execute, and the server it would start needs about 650
-MB of memory on a phone. Nothing in VSCodroid works around that, so do not expect error squiggles
-or completion for Java.
+Support for Java extension from Open VSX installs, and whether it runs has not been measured: it
+starts its server by the JDK's full path, which VSCodroid now hands to the system loader when the
+extension uses `spawn`, `execFile` or their synchronous forms, but the server needs a great deal of
+memory on a phone, and the JDK cannot start its own helper programs outside a terminal (see
+[Toolchains Must Be Started by Name](#toolchains-must-be-started-by-name)). Do not count on error squiggles or
+completion for Java.
 
 **C and C++ have a language server.** The C/C++ toolchain includes `clangd`, and the clangd
 extension from Open VSX talks to it: see [C and C++](#c-and-c). There is no debugger for either.
@@ -984,7 +1147,8 @@ extension from Open VSX talks to it: see [C and C++](#c-and-c). There is no debu
 program with no Android build, so `npx tsc` stops with
 `Unable to resolve ... Either your platform is unsupported`. Install `typescript@6` instead, which compiles in JavaScript and works
 here. The editor's own TypeScript checking is separate and is not affected. Node itself runs
-`.ts` files directly (`node file.ts`) as long as they use only syntax that can be stripped.
+`.ts` files directly (`node file.ts`) as long as they use only syntax that can be stripped and
+name the `.ts` file in every relative import.
 
 ### Installing During First Run
 
@@ -993,15 +1157,17 @@ download in the background. Codex is a tool and not a language, so the picker do
 it; install it from the Toolchains screen, as described in the next section.
 
 Toolchains are never bundled inside the APK. Play Store installs fetch them as
-on-demand asset packs; sideloaded installs download them over HTTPS from the
-[latest GitHub Release](https://github.com/rmyndharis/VSCodroid/releases/latest).
+on-demand asset packs; sideloaded installs download them over HTTPS from this app
+version's GitHub Release when the asset is available, falling back to the
+[latest release](https://github.com/rmyndharis/VSCodroid/releases/latest).
 Either way they land in the app's own storage and survive app updates.
 
 ### Installing After Setup
 
-The Language Picker stops appearing once you answer it with Continue or Skip, but the
-screen it offers stays reachable, by two routes. From the editor, run
-**VSCodroid: Manage Toolchains** from the Command Palette (**Ctrl+Shift+P**). From
+The Language Picker stops appearing once you answer it with Skip, or with Continue once the
+downloads it started have ended, but the screen it offers stays reachable, by two routes.
+From the editor, run **VSCodroid: Manage Toolchains** from the Command Palette
+(**Ctrl+Shift+P**). From
 outside it, **touch and hold the VSCodroid icon** (on the home screen or in the app
 drawer) and choose **Manage toolchains**. Both open the same screen, and installing
 and removing work exactly as they do during setup, so a language you skipped is not
@@ -1065,7 +1231,9 @@ start. So it does not work:
 
 - in a terminal where `LD_PRELOAD` has been set to `null`, the switch that section describes,
   where `cc` answers `Permission denied`;
-- when an extension starts a compiler itself, which does not go through a terminal;
+- when an extension starts a compiler through a shell or by its name alone. Started by its full
+  path, without a shell, it is given the terminal's exec interceptor and its own path, which has
+  not been tried with an extension;
 - as the command of a `"type": "process"` task, which is started directly. Use a
   `"type": "shell"` task instead.
 
@@ -1123,7 +1291,7 @@ files in the project and run commands. The `codex` command in a terminal shares 
 What to know before using it:
 
 - **Space.** The extension is about 420 MB to download and about 1.2 GB once unpacked, on top of the
-  toolchain's 360 MB, and Codex keeps its own data under `~/.codex`: about 150 MB after a few runs, 50 MB of it
+  toolchain's 395 MB, and Codex keeps its own data under `~/.codex`: about 150 MB after a few runs, 50 MB of it
   a catalogue of plugins it fetches when it first starts. A phone short of space may not have room for the
   extension, or for the next update of the app once it is installed.
 - **Approvals.** The engine's own sandbox is not available on Android: `codex sandbox` answers that it is not
@@ -1182,7 +1350,7 @@ The status bar shows a phantom process count. This tells you how many background
 
 ### Zen Mode
 
-**Ctrl+K Z** enters Zen Mode, a distraction-free fullscreen editing experience. Press **Esc Esc** (double Esc) to exit.
+Use **View: Toggle Zen Mode** in the Command Palette to enter or leave Zen Mode, a distraction-free fullscreen editing experience. On a hardware keyboard, **Ctrl+K Z** enters it and **Esc Esc** (double Esc) leaves it.
 
 ### Saving Battery
 
@@ -1246,6 +1414,12 @@ In the status bar:
 - Without an external keyboard, rely heavily on the Command Palette (**Ctrl+Shift+P**) and the Extra Key Row.
 - Pinch-to-zoom is disabled to prevent layout issues; [Text Size](#text-size) lists what makes things larger.
 
+### Full Screen
+
+For more room, hide Android's status and navigation bars: **View > Appearance > Full Screen**, or **View: Toggle Full Screen** in the Command Palette. A swipe from the edge of the screen shows the bars for a moment and they go away again. The same command leaves full screen, and VSCodroid keeps the choice for the next launch.
+
+A camera cutout keeps its band, at the top or at the side when the phone is turned, because the editor cannot go under it. The first time, Android shows its own "Viewing full screen" notice; tap **Got it**. Zen Mode switches full screen on as well and switches it off when it ends, unless you were already in full screen.
+
 ---
 
 ## Known Limitations
@@ -1275,6 +1449,7 @@ install like any other package:
 - `pydantic-core` 2.41.5, which is what `pydantic` 2.12 needs. The newest
   `pydantic` wants a later one, so install it as `pip install "pydantic<2.13"`.
 - `psutil` 7.2.2, which `ipykernel` needs for Jupyter notebooks
+- `cryptography` 50.0.2, with `cffi` 2.1.1, which it needs to load
 
 Each is available at that version only. `lxml`, `pygame`, `matplotlib`, `Pillow`
 and `scipy` still cannot be installed.
@@ -1430,7 +1605,7 @@ What still fails is a start that names a path instead of a command, when the
 start comes from an extension or is the command of a `"type": "process"` task
 itself:
 
-- an absolute path such as `$JAVA_HOME/bin/java`, which is not a `PATH` lookup at all
+- an absolute path such as `$JAVA_HOME/bin/java`, which is not a `PATH` lookup at all, unless an extension starts it with `spawn`, `execFile`, `spawnSync` or `execFileSync`, which VSCodroid hands to the system loader (see [Extensions That Bundle a Compiled Program](#extensions-that-bundle-a-compiled-program))
 - a toolchain that forks its own helper by absolute path, which is what the JDK's `lib/jspawnhelper` does
 - `jshell` started anywhere but bash, because its default engine starts a second JVM that way; the terminal's `jshell` runs your snippets in its own JVM instead
 - a script under the app's storage run by its own path: Android refuses the script file itself, before its `#!` line is ever read. Run it as `ruby script.rb` instead
@@ -1446,7 +1621,9 @@ The [C/C++ toolchain](#c-and-c) is the one exception, and it is the other way ro
 compilers get no bash function and no program on `PATH`, because starting a compiler through the
 loader by hand makes clang believe it is the loader and look for its headers in the wrong place.
 They are found on `PATH` like any program and started by the terminal's own exec, so they work in
-a terminal and in a `"type": "shell"` task and in nothing that starts a process without one.
+a terminal and in a `"type": "shell"` task. Of what starts a process without a terminal, only an
+extension's start of a compiler by its full path, without a shell, gets the same loader and the
+compiler's own path, which has not been tried with an extension.
 `clangd` is the exception to the exception: a language client starts it without a terminal, so it
 does get a program on `PATH`, which hands it the directory of clang's own headers.
 
@@ -1470,9 +1647,20 @@ is restarted by its extension within a second. If you hit the limit (other apps
 compete for the same 32 slots), close unused terminals and disable the extensions
 whose language servers **VSCodroid: Show Process Tree** marks idle.
 
+**Removing the limit (this build).** Android 14 and later let you switch the limit off:
+Developer options > **Disable child process restrictions**. The phantom process warning offers
+**Remove the Limit**, which walks you through it and opens each Android screen for you (About
+phone first, if Developer options is still locked), and **VSCodroid: Remove the Phantom Process
+Limit** starts the same steps from the Command Palette. On Android 12 and 13 there is no switch
+on the device, so the steps give you two `adb` commands to run from a computer instead.
+
+When Android reports the limit as off, the warnings stop and the status bar count stays neutral.
+Some devices do not let apps read that setting; **I Already Turned It Off** then stops the
+warnings anyway. Turn them back on with the `vscodroid.processMonitor.limitWarnings` setting.
+
 ### Memory Usage
 
-VSCodroid typically uses 400-700 MB of RAM. On devices with 4 GB or less, you may experience occasional restarts under memory pressure. Tips:
+How much memory VSCodroid uses depends mostly on what you open: each terminal and each language server is a process of its own. On devices with 4 GB or less, you may experience occasional restarts under memory pressure. Tips:
 
 - Close browser tabs and other apps to free RAM.
 - Limit concurrent terminals to 1-2.
@@ -1532,12 +1720,24 @@ itself, outside any terminal, and that start is not covered.
 VSCodroid asks the marketplace for the musl build wherever an extension
 publishes one, which is what makes that route possible at all, but the extension
 itself then has to offer a setting that lets its command be prefixed. Almost
-none do. The Codex extension is handled by the app instead: see [Codex](#codex).
+none do. The Codex extension is handled by the app instead: see [Codex](#codex). So is a
+program built for Android itself that an extension downloads into its storage and then starts with `spawn`,
+`execFile` or their synchronous forms: the app hands it to the system loader, which is how the engine of Google
+Antigravity runs (see [Google Antigravity](#google-antigravity)), and gives it the terminal's program loader for
+whatever it starts in turn, unless the start names, runs in or searches `~/.gemini`.
 
 **How to recognise it.** The extension is installed and enabled, its commands are
 missing from the Command Palette or do nothing when run, and the Problems panel
 and status bar stay empty. Run **Developer: Show Logs...** from the Command
 Palette and read the extension host log; the reason is there and nowhere else.
+
+**An example is Kilo Code.** Version 7.8.27 installs and its icon appears in the
+Activity Bar, but its panel stays empty. The log says `Activating extension
+kilocode.kilo-code failed` with `Unsupported platform: android`, raised by
+Playwright, a library the extension carries, and the engine program it ships
+needs `libstdc++`, which VSCodroid does not provide. Neither is something to
+change on your side. For an AI assistant that runs here, see [Codex](#codex);
+GitHub Copilot Chat is built in.
 
 **One variant is loud rather than silent.** An extension that publishes a
 separate build per platform, with no musl build and no platform-independent one,
@@ -1573,7 +1773,7 @@ VSCodroid's own screens follow the same list: the setup progress, the toolchain
 picker, and the notifications and dialogs the app puts on screen are translated
 into those thirteen languages too. On Android 13 and later they can be set
 separately from the phone, under Settings, Apps, VSCodroid, Language, and the
-editor follows that choice as well. Android 11 and 12 have no such setting, so
+editor follows that choice as well. Android 10, 11 and 12 have no such setting, so
 there the app and the editor follow the phone's language.
 
 VSCodroid's own commands, settings and the Get Started walkthrough are
@@ -1585,7 +1785,9 @@ string the translation packs do not cover, roughly one in fifty. And the
 messages an extension shows while it is running, VSCodroid's own included: what
 is translated for an extension is what its manifest declares, its commands and
 its settings, while the notices it puts on screen as it works are written into
-its code.
+its code. The exceptions are VSCodroid's two notices about the Google Antigravity
+engine: the one that says what turning the engine on exposes, translated with its
+buttons, and the one that names a settings file whose error keeps the engine off.
 
 Changing the language while VSCodroid is running takes effect on the spot: the
 editor reloads in the new one. What does not change is anything already written,
@@ -1596,9 +1798,21 @@ change.
 
 VS Code's web client runs as a single window. You cannot open multiple VS Code windows side by side. However, you can use Android's split-screen mode to pair VSCodroid with another app (like a browser for previewing).
 
+### A Program Changes a Device Folder While It Opens
+
+While a device folder is opening, VSCodroid shows a progress dialog and records what a program that was already running, such as a terminal command, changes in the folder's copy, then sends it once the folder is open: a file or folder it deletes is deleted on the device too, also one it renamed first, through the same checks as a delete in the editor, a file it saves is sent, and a folder it renames is renamed on the device, with what was saved in it. The folder already open is recorded the same way while you open another one: if that other folder does not open, what a program changed in the folder already open in the meantime is sent once VSCodroid watches it again, and if it does open, those changes are ones made while the folder was closed, as described below. Some changes are not carried through then. A change inside a folder that appeared on the device since the folder was last opened is not seen: a file saved there reaches the device at its next save or the next open, and a file deleted there comes back at the next open. A file deleted during that time stays on the device, with a notice, when VSCodroid has never read the whole of that file: each open reads up to about 64 MB of the files it kept from before, so in a large folder this can take a few opens. A folder it moves out of the folder stays on the device and comes back at the next open. A folder renamed onto an existing empty folder ends up on the device under both names. If sending these changes fails partway, a notice says so, and for the folder already open it says they were made while another folder was opening: a file saved then reaches the device at its next save, a file deleted then comes back at the next open, and a folder renamed then keeps its old name on the device. Closing the folder, opening another, or closing VSCodroid itself (for example by swiping it away from the recent apps) before they are all sent, or before the folder has finished opening, leaves what was not sent as a change made while the folder was closed, without a notice: a file saved then reaches the device at the next open, and a file deleted then comes back at the next open. Nothing is lost. Start such commands after the dialog has closed.
+
+### A Program Writes a File While Its Folder Opens
+
+When opening a device folder brings in a newer copy of a file you already have and a program saves into that file in the same moment, the save is kept beside it as `<name>.local-<time>`, in the editor and in the device folder, and a notice says so. If the storage is full, as much of the save as could be copied is kept under that name and a notice says the save could not be kept whole. Three cases are not covered, each within a fraction of a second of the newer copy going in: a save into the old file made just after VSCodroid has looked at it for the last time, a save made by renaming a finished file over the name, and a file a program creates at the name of one the folder is bringing in for the first time. In those, what the program wrote goes. Let such programs finish before you open the folder.
+
+### Saving a Download Over an Existing File
+
+A download saved over a file that already exists is copied in two steps, and Android offers no way to replace a document in one. If the storage fails in the middle of the second step, for example a memory card is removed or a cloud drive reports an error, that file can be left partly overwritten. Download to a new name when the destination is removable or on a cloud drive.
+
 ### Storage
 
-Core installation extracts approximately 603 MB to internal storage. With Ruby and Java installed, expect around 830 MB, and about 1,090 MB with C/C++ as well. The Codex toolchain adds about 360 MB. Setup needs about 800 MB free before it starts, which is more than it ends up occupying because extraction needs room to work. If it refuses, it asks for the shortfall it measured rather than the whole figure, so a device part of the way through is asked only for what is missing. Beyond it, keep a few hundred MB free for node_modules, build artifacts and caches.
+Core installation extracts approximately 603 MB to internal storage. With Ruby and Java installed, expect around 840 MB, and about 1,120 MB with C/C++ as well. The Codex toolchain adds about 395 MB. The core figure, which the totals include, is the size of its files; on disk they take more, because the filesystem allocates every file and directory in whole blocks. Setup counts that allocation for each file it is about to write and adds a small working margin, which is why it needs about 800 MB free before it starts. If it refuses, it asks for the shortfall it measured rather than the whole figure, so a device part of the way through is asked only for what is missing. Beyond it, keep a few hundred MB free for node_modules, build artifacts and caches.
 
 ---
 
@@ -1668,6 +1882,30 @@ If `node`, `python3`, `git`, or other tools show "command not found":
 2. Verify the tool exists: `ls -la $(which node)` (should point to the bundled binary).
 3. If the issue persists, close the app completely and reopen.
 
+When `~/.bashrc`, `~/.bash_profile`, `~/.tmux.conf` or `~/.ssh/config` is a link to a file that does not exist, in a folder that does, VSCodroid creates that file with its own setup at the next launch; make the file exist with your own text to keep it.
+
+### Permission Denied on a File in Downloads
+
+`cp`, `cat` and other terminal commands answer `Permission denied` for a file
+the browser or another app saved in Downloads, Documents or elsewhere in shared
+storage. `cp` names the destination in that message, which makes the project
+folder look like the problem; it is the file being read. VSCodroid holds no
+storage permission, so in the terminal `ls /sdcard/Download` lists only the
+files VSCodroid saved there itself.
+
+Bring the file inside instead:
+
+- In the Explorer, long-press a folder or the empty area below the files and
+  choose **Upload...**, then pick the file. This reaches a file that sits
+  directly in Downloads.
+- Or run **VSCodroid: Open Folder from Device** and allow the folder that holds
+  the files, as [Opening Files and Folders](#opening-files-and-folders)
+  describes. A terminal opened there copies in both directions:
+  `cp name.txt ~/projects/` and `cp ~/projects/name.txt .`.
+
+Android has no `/tmp` either, so a command that writes there answers the same
+way; use `$TMPDIR`.
+
 ### Extensions Not Installing
 
 1. Check your internet connection: extension search and download require connectivity.
@@ -1727,6 +1965,23 @@ This is usually caused by Android's memory management killing background process
 3. Check the process monitor in the status bar: if phantom count is high, close unused terminals.
 4. On devices with 4 GB RAM or less, consider keeping only one project open at a time.
 5. If it keeps happening, send a report; see [Sending a Bug Report](#sending-a-bug-report).
+
+### Settings or Sign-ins Missing After a Start
+
+The editor's page lives at a local address, `127.0.0.1` and a port, and the
+editor keeps your settings, sign-ins and open files under that address. If
+another app is using the port when VSCodroid starts, the editor opens on another
+port for that session and says so. Your settings, sign-ins and open files are
+then not shown, but they are not lost:
+
+1. Close the app that uses the port, if you know which one it is.
+2. Tap **Stop Server** on the notice that says so, or in VSCodroid's notification, then
+   open VSCodroid again. If the notice is gone and you turned notifications off for
+   VSCodroid, use **Force stop** for VSCodroid in the system's app settings instead. Every
+   start tries the usual port first.
+3. What you change in such a session stays with the other port, and comes back
+   only if a later start has to use that port again. Save your files before you
+   stop.
 
 ### Dev Server Not Accessible in Browser
 

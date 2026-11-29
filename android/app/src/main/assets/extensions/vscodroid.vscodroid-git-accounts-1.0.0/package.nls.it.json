@@ -1,0 +1,10 @@
+{
+  "displayName": "VSCodroid Account Git",
+  "description": "Accedi a GitHub e GitLab perché push, pull e clone funzionino senza terminale",
+  "command.signInGitHub": "VSCodroid: Accedi a GitHub",
+  "command.signInGitLab": "VSCodroid: Accedi a GitLab",
+  "command.cloneFromGitLab": "VSCodroid: Clona da GitLab",
+  "command.signOut": "VSCodroid: Esci da un account Git",
+  "command.chooseRepoFolder": "VSCodroid: Scegli dove salvare i repository",
+  "command.setIdentity": "VSCodroid: Imposta nome ed email dei commit"
+}

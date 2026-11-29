@@ -3,8 +3,8 @@
 
     check-build-steps.py
 
-Seven assertions, all about scripts nobody notices are missing until an app is
-built without them, or shipped without them having run:
+Nine assertions, nearly all about scripts nobody notices are missing until an
+app is built without them, or shipped without them having run:
 
   * every shell script a workflow runs is mentioned in CONTRIBUTING.md, so
     following the documentation produces the tree CI produces;
@@ -26,13 +26,22 @@ built without them, or shipped without them having run:
   * build.yml and release.yml set up the same NDK, so the native pieces a
     release ships are built by the compiler every pull request was measured
     against;
+  * the user guide names the npm major download-npm.sh ships, so the version
+    its Bundled Tools list promises is the one the terminal has;
   * every scripts/check-*.py is invoked by something -- a workflow, a build
     script or the Gradle build. Not "by both workflows", which is right for the
     self-checks and wrong here: two of the no-argument checkers deliberately run
     in build.yml rather than lint.yml because they read an assets tree lint does
     not build, and the rest are invoked with arguments from a script or from
     Gradle. The answerable question for this family is whether anything runs
-    them at all.
+    them at all. A scripts/check-*.js is asked the same question;
+  * build.yml's assets cache key hashes every script that shapes the server
+    tree and every licence notice the build job copies into the cached tree, so
+    an edit to one cannot meet an exact hit and ship the cached copy.
+
+A workflow step or job only counts as running what it names when it can run
+and fail: one under an `if:` that LIVE_CONDITIONS does not list for its
+workflow, or allowed to fail by `continue-on-error`, counts as running nothing.
 
 The first three are about `.sh` and say so. The JavaScript rule is deliberately
 not folded into them: those three pair four sources, build.yml, release.yml,
@@ -52,6 +61,7 @@ Scripts that only prepare optional extras may be documented without being in
 build-all.sh -- the direction that matters is that nothing CI needs is absent.
 """
 
+import fnmatch
 import pathlib
 import re
 import sys
@@ -128,6 +138,17 @@ PINNED_NODE = re.compile(r'node-version:\s*"?(\d+)')
 # version written into `sdkmanager "ndk;..."` directly, so a second literal added
 # beside the pin is caught in the same file rather than only across the two.
 NDK_WORKFLOWS = ("build.yml", "release.yml")
+
+# The guide's Bundled Tools list tells a person which npm the terminal has, and
+# nothing held it to the npm that ships. npm is not a Termux package, so the
+# release's build manifest, which the other tools in that list are compared
+# with, does not record it: download-npm.sh declares it in NPM_VERSION and
+# asserts the Node tarball carries exactly that. The major only, as the guide
+# gives it.
+NPM_SOURCE = ROOT / "scripts/download-npm.sh"
+GUIDE = ROOT / "docs/USER_GUIDE.md"
+SHIPPED_NPM = re.compile(r'^NPM_VERSION="(\d+)\.', re.M)
+GUIDED_NPM = re.compile(r"^npm -v\s+# npm (\d+)\.x$", re.M)
 PINNED_NDK = re.compile(r'(?:NDK_VERSION:\s*"?|ndk[;/])(\d[\w.]*)')
 
 
@@ -163,34 +184,116 @@ def executable_lines(path) -> str:
         raise Unreadable(f"{path} could not be read  {e}") from e
     kept = [line for line in text.splitlines()
             if not line.lstrip().startswith(("#", "//"))]
-    return "\n".join(drop_disabled_steps(kept))
+    if path.parent == WORKFLOWS:
+        kept = drop_disabled_steps(kept, LIVE_CONDITIONS.get(path.name, ()), path.name)
+    return "\n".join(kept)
 
 
-def drop_disabled_steps(lines: list) -> list:
-    """Remove workflow step blocks whose `if:` is a literal false.
+# The `if:` a step or a job may carry and still count as run, by workflow, exactly as
+# the workflow writes it. Every other condition, and any `continue-on-error` that is
+# not `false`, takes the step or the job out of what the rules here count: a
+# self-check under `if: ${{ false }}`, under an event its workflow never sees, or
+# allowed to fail, is unrun or toothless while its `run:` line still reads as wired.
+# Measured before this table existed: `if: ${{ false }}` on lint.yml's
+# JavaScript runtime step left every rule here green. Whether a listed condition
+# holds on the path that matters is a judgement made when it is added: a step
+# skipped on an exact assets cache hit is covered by that key, and a tag-only step
+# runs on every tag. Per workflow, because the same words mean different things in
+# two files: `github.event_name == 'push'` is every tag in release.yml and would be
+# no pull request at all in lint.yml.
+LIVE_CONDITIONS = {
+    "build.yml": {"steps.cache-assets.outputs.cache-hit != 'true'"},
+    "codeoss-build.yml": {"${{ !inputs.fresh }}", "steps.cache.outputs.cache-hit != 'true'",
+                          "always()"},
+    "lint.yml": {"always()"},
+    "pages.yml": {"github.event_name != 'workflow_run' || "
+                  "github.event.workflow_run.conclusion == 'success'"},
+    "r8.yml": {"always()"},
+    "release.yml": {"github.event_name == 'push'",
+                    "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+                    "always()"},
+}
 
-    Commenting a command out is one of the two canonical ways to silence a CI step;
-    `if: false` is the other, and it leaves the `run:` line untouched, so a rule
-    that only strips comments still counts a step GitHub Actions will skip. A step
-    block runs from one `- ` bullet at step indentation to the next.
+# The layout every workflow here is written in: jobs at two spaces, their keys at
+# four, step bullets at six and step keys at eight. Read by position rather than
+# parsed, because this script needs no PyYAML; a workflow written another way is
+# refused rather than read wrong, since a step this reader cannot place is a step
+# whose condition it cannot see.
+JOB = re.compile(r"^  [A-Za-z_][\w-]*:\s*$")
+JOB_KEY = re.compile(r"^    (if|continue-on-error):(.*)$")
+STEPS = re.compile(r"^(\s*)steps:\s*$")
+STEP = re.compile(r"^      - ")
+STEP_KEY = re.compile(r"^(?:      - |        )(if|continue-on-error):(.*)$")
 
-    Bounded on purpose, and the bound is the point: only the literal form is caught.
-    `if: ${{ false }}`, or an expression that happens to be false at run time, is
-    not, and cannot be without evaluating GitHub's expression language. No workflow
-    here uses any form today -- measured, zero occurrences -- so this changes
-    nothing in the current tree and only starts acting when someone disables a step
-    that way.
+
+def switched_off(block, key, live):
+    """Whether a job or step block carries a condition that keeps it from counting."""
+    for line in block:
+        found = key.match(line)
+        if not found:
+            continue
+        name, value = found.group(1), found.group(2).strip()
+        if name == "if" and value not in live:
+            return True
+        if name == "continue-on-error" and value != "false":
+            return True
+    return False
+
+
+def drop_disabled_steps(lines: list, live=(), name="workflow") -> list:
+    """Remove the jobs and steps of a workflow that cannot run, or cannot fail.
+
+    Commenting a command out is one canonical way to silence a CI step; a condition
+    is the other, and it leaves the `run:` line untouched, so a rule that only
+    strips comments still counts a step GitHub Actions will skip. `if: false` was
+    the one form caught here, and `if: ${{ false }}`, an event the workflow never
+    sees, or `continue-on-error: true` all passed. So the test is now the other way
+    round: a condition counts only if LIVE_CONDITIONS lists it for this workflow,
+    which needs no evaluation of GitHub's expression language. A job block runs from
+    its name to the next job; a step block from its bullet to the next bullet or the
+    end of its job.
     """
-    out, block, in_block = [], [], False
-    for line in lines + ["\x00sentinel"]:
-        starts_step = line.lstrip().startswith("- ") and line.startswith("      ")
-        if starts_step or line == "\x00sentinel":
-            if in_block and not any(
-                    re.match(r"\s*if:\s*false\s*$", b) for b in block):
-                out.extend(block)
-            block, in_block = [], True
-        if line != "\x00sentinel":
-            (block if in_block else out).append(line)
+    for i, line in enumerate(lines):
+        steps = STEPS.match(line)
+        first = next((l for l in lines[i + 1:] if l.strip()), "") if steps else ""
+        if steps and (len(steps.group(1)) != 4 or not STEP.match(first)):
+            raise Unreadable(f"{name}: a steps: list this reader cannot place (key at "
+                             f"{len(steps.group(1))} spaces, first step {first.strip()[:40]!r}); "
+                             "it expects the key at 4 and each step's bullet at 6")
+
+    # Jobs first: a job's own condition takes every step in it along.
+    jobs, job, in_jobs = [], None, False
+    for line in lines:
+        if re.match(r"^\S", line):
+            in_jobs, job = line.startswith("jobs:"), None
+            jobs.append((False, [line]))
+        elif in_jobs and JOB.match(line):
+            job = [line]
+            jobs.append((True, job))
+        elif job is not None:
+            job.append(line)
+        else:
+            jobs.append((False, [line]))
+
+    out = []
+    for is_job, block in jobs:
+        if is_job and switched_off(block, JOB_KEY, live):
+            continue
+        step = None
+        for line in block + ["\x00end"]:
+            ends = line == "\x00end" or STEP.match(line) or re.match(r"^ {0,7}\S", line)
+            if step is not None and ends:
+                if not switched_off(step, STEP_KEY, live):
+                    out.extend(step)
+                step = None
+            if line == "\x00end":
+                break
+            if STEP.match(line):
+                step = [line]
+            elif step is not None:
+                step.append(line)
+            else:
+                out.append(line)
     return out
 
 
@@ -264,6 +367,10 @@ def _main() -> int:
         print("  FAIL   no 'build' job in build.yml; the job layout changed")
         return 1
     ci_pr = set(IN_WORKFLOW.findall(build_job))
+    if not ci_pr:
+        print("  FAIL   no scripts found in build.yml's build job; "
+              "the pattern stopped matching")
+        return 1
 
     # Its counterpart on the tag path. The two prepare the same assets and are
     # maintained by hand as two lists, which is the arrangement that drifts.
@@ -383,6 +490,19 @@ def _main() -> int:
         else:
             print(f"  ok     {wf_name} sets up Node {shipped.group(1)}, the major that ships")
 
+    shipped_npm = SHIPPED_NPM.search(NPM_SOURCE.read_text())
+    guided_npm = GUIDED_NPM.findall(GUIDE.read_text())
+    if not shipped_npm or len(guided_npm) != 1:
+        print(f"  FAIL   could not read npm's major from {NPM_SOURCE.name} NPM_VERSION and from the "
+              "one `npm -v` line of the guide's Bundled Tools list; the pattern stopped matching")
+        return 1
+    if guided_npm[0] != shipped_npm.group(1):
+        print(f"  FAIL   docs/USER_GUIDE.md says npm {guided_npm[0]}.x, and the APK ships npm "
+              f"{shipped_npm.group(1)} ({NPM_SOURCE.name} NPM_VERSION). Correct the guide's Bundled Tools list.")
+        failed = True
+    else:
+        print(f"  ok     the user guide names npm {shipped_npm.group(1)}.x, the major that ships")
+
     pinned_ndk = {}
     for wf_name in NDK_WORKFLOWS:
         found = set(PINNED_NDK.findall(executable_lines(WORKFLOWS / wf_name)))
@@ -401,9 +521,12 @@ def _main() -> int:
     else:
         print(f"  ok     {' and '.join(NDK_WORKFLOWS)} both set up NDK {versions.pop()}")
 
-    checkers = {p.name for p in (ROOT / "scripts").glob("check-*.py")}
+    # The JavaScript checkers as well: check-editcontext-ime.js reads a patched
+    # source tree, which lint.yml does not have, so it cannot be a test-*.js
+    # self-check and only its place in build-vscode-oss.sh runs it.
+    checkers = {p.name for kind in ("py", "js") for p in (ROOT / "scripts").glob(f"check-*.{kind}")}
     if not checkers:
-        print("  FAIL   no scripts/check-*.py matched; the glob stopped matching")
+        print("  FAIL   no scripts/check-*.py or check-*.js matched; the glob stopped matching")
         return 1
 
     runners = [p for pattern in RUNNERS_OF_CHECKERS
@@ -422,13 +545,16 @@ def _main() -> int:
         # Requiring `python3` on the same line covers all three real forms --
         # `python3 scripts/x.py` in a workflow, `python3 "$SCRIPT_DIR/x.py"` in a
         # shell script, and `"python3", "scripts/x.py"` in the Gradle build -- and
-        # excludes a bare filename in a key, a comment or a doc string.
+        # excludes a bare filename in a key, a comment or a doc string. A
+        # JavaScript checker is run by `node` in the same way; the word has to
+        # stand alone, because a cache key names download-node.sh.
         wired |= {name for name in checkers
                   for line in text.splitlines()
-                  if name in line and "python3" in line}
+                  if name in line and ("python3" in line if name.endswith(".py")
+                                       else re.search(r"(?<![\w-])node\s", line))}
 
-    # Every script the server build runs over its output has to be in the cache
-    # key that decides whether the cached asset tree is taken again.
+    # Every script the server build runs, Python or JavaScript, has to be in the
+    # cache key that decides whether the cached asset tree is taken again.
     #
     # The `assets-` key deliberately hashes files no step in the job reads: on an
     # exact hit the server is neither downloaded nor fetched, so the key is the
@@ -440,13 +566,13 @@ def _main() -> int:
     # the copy already there.
     build_sh = ROOT / "scripts" / "build-vscode-oss.sh"
     workflow = ROOT / ".github" / "workflows" / "build.yml"
+    key_line = next(
+        (l for l in workflow.read_text().splitlines() if "assets-" in l and "hashFiles" in l),
+        "",
+    ) if workflow.is_file() else ""
     if build_sh.is_file() and workflow.is_file():
-        shapers = set(re.findall(r'\$SCRIPT_DIR/([\w.-]+\.py)', build_sh.read_text()))
-        key_line = next(
-            (l for l in workflow.read_text().splitlines() if "assets-" in l and "hashFiles" in l),
-            "",
-        )
-        keyed = set(re.findall(r"scripts/([\w.-]+\.py)", key_line))
+        shapers = set(re.findall(r'\$SCRIPT_DIR/([\w.-]+\.(?:py|js))', build_sh.read_text()))
+        keyed = set(re.findall(r"scripts/([\w.-]+\.(?:py|js))", key_line))
         missing_from_key = shapers - keyed
         if missing_from_key:
             report("scripts that shape the server tarball but are not in the assets cache key",
@@ -459,6 +585,33 @@ def _main() -> int:
             print(f"  ok     all {len(shapers)} scripts that shape the server tree are in "
                   "the assets cache key")
 
+    # The same question of what the build job's scripts copy in from the repository
+    # itself rather than produce. download-termux-tools.sh and
+    # download-musl-loader.sh place licenses/LICENSE.ICU and licenses/COPYRIGHT.musl
+    # under assets/usr/share/doc, which the assets cache restores whole, so an edit
+    # to either text alone met an exact hit and the debug APK kept the old notice.
+    if workflow.is_file():
+        notices = set()
+        for script in sorted(ci_pr):
+            path = ROOT / "scripts" / script
+            if path.is_file():
+                notices |= set(re.findall(r"\$ROOT_DIR/(licenses/[\w.+-]+)", executable_lines(path)))
+        globs = re.findall(r"'([^']+)'", key_line)
+        unkeyed = {n for n in notices if not any(fnmatch.fnmatchcase(n, g) for g in globs)}
+        if not notices:
+            print("  FAIL   no build job script names a file under licenses/; the pattern "
+                  "stopped matching, so this rule was about to pass by reading nothing")
+            return 1
+        if unkeyed:
+            report("licence notices the build job copies into the cached tree but the assets "
+                   "cache key does not hash", unkeyed,
+                   ".github/workflows/build.yml, the assets- hashFiles list",
+                   "On an exact hit the cached copy ships, whatever the file says now.")
+            failed = True
+        else:
+            print(f"  ok     all {len(notices)} licence notices the build job copies into the "
+                  "cached tree are in the assets cache key")
+
     unwired = checkers - wired
     if unwired:
         report("checkers in scripts/ that nothing invokes", unwired,
@@ -467,7 +620,7 @@ def _main() -> int:
                " its presence in the tree reads as coverage.")
         failed = True
     else:
-        print(f"  ok     all {len(checkers)} scripts/check-*.py are invoked, "
+        print(f"  ok     all {len(checkers)} scripts/check-*.py and check-*.js are invoked, "
               f"across {len(runners)} files that could run one")
 
     return 1 if failed else 0

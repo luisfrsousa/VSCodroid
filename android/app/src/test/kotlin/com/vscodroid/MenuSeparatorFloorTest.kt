@@ -30,8 +30,8 @@ class MenuSeparatorFloorTest {
 
     private val injected: String =
         SourceScan.body(
-            SourceScan.read("src/main/kotlin/com/vscodroid/MainActivity.kt"),
-            "private fun injectTouchTargetCSS(",
+            SourceScan.read("src/main/kotlin/com/vscodroid/MainActivityPageScripts.kt"),
+            "internal fun MainActivity.injectTouchTargetCSS(",
         )
 
     /** The repository root is two levels above `android/app`, this suite's working directory. */
@@ -96,5 +96,86 @@ class MenuSeparatorFloorTest {
                     )
                 }
             }
+    }
+
+    @Test
+    fun `menu item highlights fill the enlarged row and labels clear the check column`() {
+        assertTrue(
+            mobileMenuBlock.contains(".action-menu-item") &&
+                mobileMenuBlock.contains("min-height: 44px") &&
+                mobileMenuBlock.contains("height: auto"),
+            "workbench.css raises .action-item to 44px while leaving .action-menu-item at 24px, " +
+                "so the hover/focus highlight covers only a 24px strip above the label",
+        )
+        assertTrue(
+            mobileMenuBlock.contains("max-height: none") &&
+                mobileMenuBlock.contains("2em") &&
+                !mobileMenuBlock.contains("padding: 8px 24px 8px 12px"),
+            "workbench.css caps label max-height at 100% of 24px and sets 12px left padding, " +
+                "overlapping the 2em check mark with the first letter",
+        )
+        assertTrue(
+            injected.contains(".context-view .monaco-menu .action-menu-item") &&
+                injected.contains("min-height: 40px") &&
+                injected.contains("height: auto"),
+            "MainActivity floors .context-view .action-item at 40px without expanding .action-menu-item",
+        )
+        assertTrue(
+            injected.contains("max-height: none") &&
+                injected.contains("2em") &&
+                !injected.contains("padding: 6px 12px !important"),
+            "MainActivity sets 12px left padding and inherits 100% max-height on .context-view menu labels",
+        )
+    }
+
+    @Test
+    fun `titlebar chat toggle and more actions expand to touch-usable targets`() {
+        val pillRule = Regex("""\.part\.titlebar \.agent-status-pill\s*\{[^}]+\}""").find(injected)?.value
+        val chatRule = Regex("""\.part\.titlebar \.agent-status-badge-section\.sparkle \.action-container\s*\{[^}]+\}""")
+            .find(injected)?.value
+        val moreRule = Regex("""\.part\.titlebar \.agent-status-badge-section\.sparkle \.dropdown-action-container\s*\{[^}]+\}""")
+            .find(injected)?.value
+        assertTrue(pillRule != null && pillRule.contains("height:"), "titlebar pill height missing in coarse sheet")
+        assertTrue(chatRule != null && chatRule.contains("min-width: 36px"), "titlebar Chat toggle min-width < 36px")
+        assertTrue(moreRule != null && moreRule.contains("width: 32px"), "titlebar More Actions width < 32px")
+    }
+
+    @Test
+    fun `portrait welcome walkthrough wraps shortcut messages and constrains step buttons`() {
+        val narrowBlock = injected.substringAfter("@media (max-width: 533px) {", "")
+        assertTrue(narrowBlock.isNotEmpty(), "narrow viewport @media block missing in injectTouchTargetCSS")
+
+        val stepContainerRule = Regex("""\.gettingStartedSlideDetails \.getting-started-step \.step-container\s*\{[^}]+\}""")
+            .find(narrowBlock)?.value
+        val shortcutRule = Regex("""\.gettingStartedSlideDetails \.getting-started-step \.shortcut-message\s*\{[^}]+\}""")
+            .find(narrowBlock)?.value
+        val keybindingRule = Regex("""\.gettingStartedSlideDetails \.getting-started-step \.shortcut-message \.monaco-keybinding\s*\{[^}]+\}""")
+            .find(narrowBlock)?.value
+        val buttonRule = Regex("""\.gettingStartedSlideDetails \.getting-started-step \.step-description-container \.monaco-button\s*\{[^}]+\}""")
+            .find(narrowBlock)?.value
+
+        assertTrue(
+            stepContainerRule != null && stepContainerRule.contains("min-width: 0"),
+            "narrow viewport CSS must set min-width: 0 on .gettingStartedSlideDetails .getting-started-step .step-container",
+        )
+        assertTrue(
+            shortcutRule != null &&
+                shortcutRule.contains("flex-wrap: wrap") &&
+                shortcutRule.contains("white-space: normal") &&
+                shortcutRule.contains("row-gap: 4px"),
+            "narrow viewport CSS must wrap .shortcut-message with normal whitespace so keycaps do not clip",
+        )
+        assertTrue(
+            keybindingRule != null &&
+                keybindingRule.contains("flex-wrap: wrap") &&
+                keybindingRule.contains("row-gap: 2px"),
+            "narrow viewport CSS must wrap .shortcut-message .monaco-keybinding chords",
+        )
+        assertTrue(
+            buttonRule != null &&
+                buttonRule.contains("max-width: 100%") &&
+                buttonRule.contains("min-width: 0"),
+            "narrow viewport CSS must clamp .step-description-container .monaco-button within 100% width",
+        )
     }
 }

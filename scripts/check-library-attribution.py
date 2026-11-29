@@ -141,9 +141,9 @@ BINARY_MAGIC = (
 # compiled here from scripts/exec-trampoline.c against Bionic alone; the two
 # Claude Code files are compiled here from scripts/claude-launch.c and
 # scripts/seccomp-shim.c, the second freestanding, so it links against no libc
-# at all -- it is loaded beside musl's and calls the kernel directly; and
+# at all -- it is loaded beside musl's and calls the kernel directly;
 # libselfexe.so is compiled here from scripts/selfexe-shim.c against Bionic
-# alone.
+# alone; and so is libmove-noreplace.so, from scripts/move-noreplace.c.
 LIBRARIES = {
     # --- built here, MIT, no third-party obligation ---
     "libglibc-shim.so": ("VSCodroid", "MIT"),
@@ -161,6 +161,7 @@ LIBRARIES = {
     "libclaude-launch.so": ("VSCodroid", "MIT"),
     "libseccomp-shim.so": ("VSCodroid", "MIT"),
     "libselfexe.so": ("VSCodroid", "MIT"),
+    "libmove-noreplace.so": ("VSCodroid", "MIT"),
     # --- copyleft: attribution AND a source offer ---
     "libbash.so": ("Bash", "GPL-3.0"),
     "libgit.so": ("Git", "GPL-2.0"),
@@ -193,6 +194,8 @@ LIBRARIES = {
     "libtmux.so": ("tmux", "ISC"),
     "libssh.so": ("OpenSSH", "BSD"),
     "libssh-keygen.so": ("OpenSSH", "BSD"),
+    "libscp.so": ("OpenSSH", "BSD"),
+    "libsftp.so": ("OpenSSH", "BSD"),
     "libldmusl.so": ("musl libc", "MIT"),
     "libandroid-support.so": ("libandroid-support", "Apache-2.0, MIT"),
     "libandroid-glob.so": ("libandroid-glob", "BSD-3-Clause"),
@@ -436,6 +439,10 @@ NESTED_LIBRARIES = {
     # PSF, and PSF-2.0 is precisely the licence that asks for the notice to
     # travel, so the file is named for what it is.
     "usr/lib/python*/site-packages/pip/_vendor/distlib/*": ("distlib", "PSF-2.0"),
+    # OpenSSL's legacy provider, a module libcrypto loads from this directory at
+    # run time. The same project and licence as libssl and libcrypto, which the
+    # flat map above attributes.
+    "usr/lib/ossl-modules/*": ("OpenSSL", "Apache-2.0"),
     # --- the server tree's native addons ---
     "vscode-reh/node_modules/node-pty/*": ("node-pty", "MIT"),
     "vscode-reh/node_modules/@parcel/watcher/*": ("@parcel/watcher", "MIT"),

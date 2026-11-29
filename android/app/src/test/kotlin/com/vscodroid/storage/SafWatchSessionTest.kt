@@ -172,6 +172,8 @@ class SafWatchSessionTest {
         released.set(true)
         worker.join(5_000)
 
+        // A drain still running could take the job after the checks below, which would then pass for nothing.
+        assertFalse(worker.isAlive, "setup failed: the departing drain did not finish")
         assertEquals(
             listOf("slow.txt"), openedForWrite.toList(),
             "the departing drain opened a document of the folder opened after it",
@@ -239,5 +241,20 @@ class SafWatchSessionTest {
         assertTrue(closing.queue.isEmpty(), "a stop with nothing draining has to clear the queue")
         assertNotSame(closing, engine.session, "the next folder reuses the closed folder's session")
         assertTrue(engine.session.queue.isEmpty(), "the next folder starts holding old jobs")
+    }
+
+    /**
+     * A stop with no drain left to send them clears the queued saves, and the file then stays inside the
+     * app until the folder is opened again. Said only in the log, so the editor showed it as saved.
+     */
+    @Test
+    fun `a save a stop clears from the queue is announced`() {
+        val announced = mutableListOf<String>()
+        engine.onWriteBackFailed = { announced += it.name }
+        engine.session.queue.offer(saveOf("unsent.txt"))
+
+        engine.stopWatching()
+
+        assertEquals(listOf("unsent.txt"), announced)
     }
 }

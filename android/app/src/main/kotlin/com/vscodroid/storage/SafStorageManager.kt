@@ -40,14 +40,11 @@ class SafStorageManager(context: Context) {
     /**
      * The application context, whatever the caller handed over.
      *
-     * Both production callers construct this with an Activity, and one of them
-     * ([com.vscodroid.SplashActivity]) then starts [reclaimRevokedMirrors], whose
+     * A caller may supply an Activity. [com.vscodroid.SplashActivity] starts
+     * [reclaimRevokedMirrors], whose
      * detached thread captures this object and through it whatever Context it
-     * holds. That thread outlives the Activity by construction (the file says so
-     * where the thread is started), and its duration is the recursive delete of a
-     * project-sized mirror, so an Activity kept here stays reachable, with its
-     * Window and its ContextImpl, through exactly the minutes when `MainActivity`,
-     * the WebView renderer and the Node server are all starting.
+     * holds. The thread can outlive the Activity, so holding the Activity here
+     * would retain its Window and ContextImpl while startup continues.
      *
      * Nothing here needs an Activity: what is read is `contentResolver`, `filesDir`
      * (through [com.vscodroid.util.Environment]) and the preferences file, all
@@ -93,6 +90,11 @@ class SafStorageManager(context: Context) {
                 announce(file)
             }
         }
+    }
+
+    /** Reports each live preservation, or one batch for an initial sync. */
+    fun onDeviceCopiesPreserved(announce: (List<File>) -> Unit) {
+        syncEngine.onDeviceCopiesPreserved = announce
     }
 
     /**
@@ -172,6 +174,26 @@ class SafStorageManager(context: Context) {
     }
 
     /**
+     * Told when a deletion the editor made did not reach the device folder because another
+     * write to the same storage held it past the wait; see [SafSyncEngine.onDeleteBusy].
+     * On [lastKeptAnnouncedAt] with [onDeleteRefused], for the reason that one gives: its
+     * sentence also ends with the file still in the device folder.
+     */
+    fun onDeleteBusy(announce: (File) -> Unit) {
+        syncEngine.onDeleteBusy = { file ->
+            val last = lastKeptAnnouncedAt.get()
+            if (claimAnnouncement(SystemClock.elapsedRealtime(), last, lastKeptAnnouncedAt)) {
+                announce(file)
+            }
+        }
+    }
+
+    /** Reports each preserved mirror copy, or one batch for an initial sync. */
+    fun onLocalCopiesPreserved(announce: (List<File>) -> Unit) {
+        syncEngine.onLocalCopiesPreserved = announce
+    }
+
+    /**
      * Told when a folder opened without every document reaching the mirror.
      *
      * Forwarded rather than set on the engine directly, for the reason
@@ -192,6 +214,35 @@ class SafStorageManager(context: Context) {
      */
     fun onUploadIncomplete(announce: (File, Int, Boolean) -> Unit) {
         syncEngine.onUploadIncomplete = announce
+    }
+
+    /**
+     * Told when an open keeps files only the copy holds inside the app, with how many and the
+     * first of them ([SafSyncEngine.onFilesKeptInApp]). Forwarded and unthrottled, like
+     * [onUploadIncomplete]: once per open or replay, with the whole count.
+     */
+    fun onFilesKeptInApp(announce: (File, Int, String) -> Unit) {
+        syncEngine.onFilesKeptInApp = announce
+    }
+
+    /**
+     * Told when what a program changed while a folder opened could not all be sent, or, with the
+     * second argument true, what it changed in the folder already open while a switch to another
+     * folder ran and failed; see [SafSyncEngine.onOpenChangesUnsent]. Unthrottled, like
+     * [onUploadIncomplete]: it fires at most once per folder open and once per watcher a failed
+     * switch puts back.
+     */
+    fun onOpenChangesUnsent(announce: (File, Boolean) -> Unit) {
+        syncEngine.onOpenChangesUnsent = announce
+    }
+
+    /**
+     * Told when a save caught as an open put the device's newer copy in place could not be kept whole; see
+     * [SafSyncEngine.onHeldSaveIncomplete]. Unthrottled, like [onUploadIncomplete]: each names its own file, and
+     * one collapsed into another's burst is a save nobody is told about.
+     */
+    fun onHeldSaveIncomplete(announce: (File) -> Unit) {
+        syncEngine.onHeldSaveIncomplete = announce
     }
 
     private val lastFailureAnnouncedAt = AtomicLong(NEVER_ANNOUNCED)
@@ -237,7 +288,10 @@ class SafStorageManager(context: Context) {
      * does for a folder pushed off the recent list and for one whose local copy the
      * user removes.
      */
-    fun persistPermission(uri: Uri) = synchronized(grantLifecycleLock) {
+    fun persistPermission(uri: Uri) = persistPermission(uri, queryDisplayName(uri))
+
+    @JvmName("persistPermission")
+    internal fun persistPermission(uri: Uri, displayName: String?) = synchronized(grantLifecycleLock) {
         try {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
                     Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -246,7 +300,7 @@ class SafStorageManager(context: Context) {
             // read against: a reader whose snapshot of the grants was taken before this
             // line must not judge the row the next one writes.
             grantsTaken.incrementAndGet()
-            addToRecentFolders(uri)
+            addToRecentFolders(uri, displayName)
             Logger.i(tag, "Persisted permission for ${getMirrorDir(uri).name}")
         } catch (e: SecurityException) {
             // Neither the URI nor the throwable, and it takes both to be redaction at
@@ -434,7 +488,8 @@ class SafStorageManager(context: Context) {
     }
 
     /**
-     * Finishes committed removals and removes records whose ordinary copy is gone.
+     * Finishes committed removals and removes records whose ordinary copy is gone, with
+     * the scratch file and the sorted mark beside each.
      *
      * Ordinary mirrors can receive direct writes from terminals and surviving server
      * processes without taking this process's locks. A matching sync snapshot cannot
@@ -461,12 +516,20 @@ class SafStorageManager(context: Context) {
             }
 
             val partial = MIRROR_RECORD_PARTIAL.matches(name)
+            // The record's sorted mark goes as its scratch file does, when neither a copy nor a grant is left. It
+            // holds nothing, so it is not counted.
+            val mark = MIRROR_RECORD_MARK.matches(name)
             val record = MIRROR_ENTRY.matches(name) &&
                 name.endsWith(SafSyncEngine.SYNCED_RECORD_SUFFIX)
-            if (!partial && !record) return@forEach
+            if (!partial && !mark && !record) return@forEach
             // A directory with a record's name is not a record this app writes.
             if (entry.isDirectory && !Files.isSymbolicLink(entry.toPath())) return@forEach
             val hash = name.substringBefore('.')
+            // A mark is decided with its record, in the one pass that reads the grants for the pair, so the order the
+            // directory lists them in changes nothing; a mark whose record has gone is decided on its own.
+            if (mark && Files.exists(File(root, hash + SafSyncEngine.SYNCED_RECORD_SUFFIX).toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                return@forEach
+            }
             val discarded = synchronized(grantLifecycleLock) {
                 // Regrant and sync use this same lock. A dangling symbolic link also
                 // keeps its record: do not infer ownership from its missing target.
@@ -477,8 +540,12 @@ class SafStorageManager(context: Context) {
                 } else if (partial) {
                     if (entry.delete()) removed++
                     null
+                } else if (mark) {
+                    entry.delete()
+                    null
                 } else {
-                    setAside(root, name)
+                    // The mark goes once the record is out of the way, so a record that could not be set aside keeps it.
+                    setAside(root, name)?.also { File(root, hash + SafSyncEngine.SORTED_RECORD_SUFFIX).delete() }
                 }
             }
             if (discarded != null && finishOff(discarded, entry)) removed++
@@ -636,18 +703,15 @@ class SafStorageManager(context: Context) {
             Logger.w(tag, "Could not finish removing ${discarded.name}; the next launch retries")
             return false
         }
-        syncEngine.clearUploadsUnder(discarded)
-        // The second clear is for entries set aside before the records learned to move
-        // with the directory: theirs are still filed under the name the mirror had, and
-        // nothing else will ever retire them. Guarded on the path being free, because
-        // that is exactly the case this cannot tell apart. If the folder has been
-        // re-granted, the records under that name may be the new mirror's, and the two
-        // mistakes are not equal: keeping a dead record makes the next sync write a
-        // mirror over a device copy that matches it anyway, while dropping a live one
-        // lets a truncated device document overwrite the only complete copy. So the
-        // ambiguous case keeps them, and the next removal of that mirror clears them
-        // under its own discarded name.
+        // Clear both the discarded prefix and any legacy records under the original mirror path
+        // inside grantLifecycleLock. Running the discarded clear under the same lock as
+        // reclaimMirror prevents a concurrent sweep from clearing before renameUploadsUnder
+        // moves the journal entries, and the existence checks keep both clears from touching a
+        // replacement mirror or a newer discard occupying either path.
         synchronized(grantLifecycleLock) {
+            if (!Files.exists(discarded.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                syncEngine.clearUploadsUnder(discarded)
+            }
             if (!Files.exists(originalPath.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 syncEngine.clearUploadsUnder(originalPath)
             }
@@ -667,8 +731,8 @@ class SafStorageManager(context: Context) {
     /**
      * Ordinary local copies, largest first, including copies without a live grant.
      *
-     * Each copy requires explicit confirmation because direct filesystem writes can
-     * happen after any snapshot check. The compatibility field `reclaimable` is false.
+     * Every ordinary copy requires explicit confirmation (`force = true`) before
+     * removal because direct filesystem writes can happen after any snapshot check.
      * Sizing walks the directories, so this must not run on the main thread.
      */
     fun listMirrors(): List<MirrorInfo> {
@@ -689,7 +753,6 @@ class SafStorageManager(context: Context) {
                 bytes = StorageManager.dirSize(dir),
                 lastOpened = named[dir.name]?.lastOpened ?: 0L,
                 granted = dir.name in granted,
-                reclaimable = false,
             )
         }.sortedByDescending { it.bytes }
     }
@@ -740,9 +803,9 @@ class SafStorageManager(context: Context) {
      * asks the user before setting this flag. A mirror claimed in this process remains
      * protected even when [force] is true.
      *
-     * The ordinary directory rename commits the removal. Its sync record, upload
-     * records and permission are retired under the same grant lifecycle lock before a
-     * regrant can create a fresh copy. [sweepDiscardedMirrors] finishes deletion later.
+     * The ordinary directory rename commits the removal. Its sync record and the mark
+     * beside it, upload records and permission are retired under the same grant lifecycle
+     * lock before a regrant can create a fresh copy. [sweepDiscardedMirrors] finishes deletion later.
      * Sizing walks the copy, so this must not run on the main thread.
      */
     fun reclaimMirror(hash: String, force: Boolean): Long {
@@ -772,7 +835,13 @@ class SafStorageManager(context: Context) {
             } ?: return@grant RECLAIM_FAILED
             try {
                 syncEngine.renameUploadsUnder(dir, discarded)
-                setAside(root, hash + SafSyncEngine.SYNCED_RECORD_SUFFIX)
+                // The mark holds nothing; deleted rather than set aside, since nothing sweeps it under that name. Not
+                // while its record stays, as the launch pass keeps it: deleted beside a record that could not be set
+                // aside, it left that record reading as an earlier build's, and the next open sorted its files again.
+                val record = File(root, hash + SafSyncEngine.SYNCED_RECORD_SUFFIX)
+                if (setAside(root, record.name) != null || !record.exists()) {
+                    File(root, hash + SafSyncEngine.SORTED_RECORD_SUFFIX).delete()
+                }
                 releaseGrantFor(hash)
                 Logger.i(tag, "Set a device folder's local copy aside at the user's request")
                 bytes
@@ -832,7 +901,8 @@ class SafStorageManager(context: Context) {
         val mirrorDir = getMirrorDir(safUri)
         mirrorDir.mkdirs()
 
-        syncEngine.initialSync(safUri, mirrorDir, onProgress)
+        // Recording what changes while it opens, for the watcher [startFileWatcher] starts next.
+        syncEngine.initialSync(safUri, mirrorDir, recordChanges = true, onProgress = onProgress)
         updateLastOpened(safUri)
 
         // By mirror name, for the reason [persistPermission] gives: the tree URI is the
@@ -851,10 +921,17 @@ class SafStorageManager(context: Context) {
     }
 
     /**
-     * Stops the active file watcher. Call this when switching folders or on destroy.
+     * Stops the active file watcher for a switch to another folder, and records what changes in the folder it
+     * stopped watching until the next [startFileWatcher]: the one that puts that folder's watcher back after a
+     * switch that failed sends it; see [SafSyncEngine.pauseWatching]. On destroy, [shutdownFileWatcher].
      */
     fun stopFileWatcher() {
-        syncEngine.stopWatching()
+        syncEngine.pauseWatching()
+    }
+
+    /** Ends what [stopFileWatcher] recorded when the folder's watcher is not put back; see [SafSyncEngine.dropPausedRecording]. */
+    fun dropStoppedFolderRecording() {
+        syncEngine.dropPausedRecording()
     }
 
     /**
@@ -1082,14 +1159,15 @@ class SafStorageManager(context: Context) {
 
     // -- Internal --
 
-    private fun addToRecentFolders(uri: Uri) {
-        // Resolved before the lock: it is a provider round trip, and a network or MTP
-        // provider can make it a long one. Nothing in the list is read to compute it.
+    private fun addToRecentFolders(uri: Uri, displayName: String?) {
+        // The caller resolves displayName before acquiring grantLifecycleLock and
+        // recentFoldersLock: querying a network or MTP provider can block, and nothing in
+        // the list is needed to read it.
         //
         // The provider's answer and not [getDisplayName]'s fallback, which is the tree's
         // document id: stored as the folder's name it was the label in Open Recent, and
         // [noteOpened] made a link from it, a second path for the same copy.
-        val answered = queryDisplayName(uri)?.takeIf { it.isNotBlank() }
+        val answered = displayName?.takeIf { it.isNotBlank() }
         val dropped = synchronized(recentFoldersLock) {
             val folders = getPersistedFolders().toMutableList()
 
@@ -1117,26 +1195,8 @@ class SafStorageManager(context: Context) {
             evicted
         }
 
-        // The grant goes with the list entry, and until it did there was no way
-        // out at all: the reclaim pass judges a mirror by whether a permission is
-        // still persisted, so a folder that fell off this list kept its grant,
-        // looked live for ever, and its mirror could never be reclaimed by
-        // anything the app does.
-        //
-        // Safe to do here only because of what the reclaim pass refuses to delete,
-        // and that clause has been wrong once already. It used to read "a mirror
-        // holding a write that never reached the device", meaning the upload
-        // journal, which records write-backs that were ATTEMPTED and failed. A
-        // file never queued for write-back at all leaves no journal entry, and
-        // several routes end there: anything under SKIP_DIRECTORIES, so a `.git`
-        // from a terminal clone; a file below a directory past the watch cap;
-        // anything written while no watcher ran; and a copy the initial sync kept
-        // for being newer than the device document. Every one of those is the
-        // user's only copy, and eviction at the eleventh folder deleted it.
-        //
-        // The gate now asks the record instead, which has to prove a mirror is
-        // disposable rather than look for evidence that it is not. See
-        // SafSyncEngine.holdsOnlyVouchedCopies.
+        // The grant goes with the list entry. Releasing it does not delete the
+        // mirror; a local copy can contain work not present on the device.
         for (gone in dropped) {
             try {
                 context.contentResolver.releasePersistableUriPermission(
@@ -1398,7 +1458,7 @@ class SafStorageManager(context: Context) {
             safUri.lastPathSegment?.takeIf { it.isNotBlank() } ?: "Unknown"
 
         /** The longest name the filesystems Android keeps app data on take, in bytes. */
-        private const val MAX_NAME_BYTES = 255
+        internal const val MAX_NAME_BYTES = 255
 
         /**
          * [displayName] as one segment of a path, or null when it cannot be one.
@@ -1511,6 +1571,17 @@ class SafStorageManager(context: Context) {
         )
 
         /**
+         * The mark beside a record that an open of this build sorted it
+         * ([SafSyncEngine.SORTED_RECORD_SUFFIX]). Like [MIRROR_RECORD_PARTIAL], not half of a
+         * mirror, and cleared away once the mirror it belonged to has gone: left, it would stand
+         * beside the record a later grant of the same folder is given, which an earlier build may
+         * have written.
+         */
+        internal val MIRROR_RECORD_MARK = Regex(
+            "^[0-9a-f]{12}" + Regex.escape(SafSyncEngine.SORTED_RECORD_SUFFIX) + "$"
+        )
+
+        /**
          * Marks an entry renamed out of the way and awaiting deletion. Reclaimed
          * unconditionally on a later pass: nothing but this method creates one, and
          * whatever it named is already unreachable.
@@ -1593,9 +1664,9 @@ data class SafFolderInfo(
  * has no name anywhere in the app. That is precisely the mirror worth showing, so
  * the absence is carried rather than filled in with the hash.
  *
- * [reclaimable] remains false for compatibility with callers that use it to select
- * a destructive confirmation. Copies may contain files that never reached the device,
- * and direct writes can invalidate a snapshot before removal commits.
+ * Every ordinary copy requires explicit confirmation (`force = true`) before removal:
+ * copies may contain files that never reached the device, and direct writes can
+ * invalidate a snapshot before removal commits.
  */
 data class MirrorInfo(
     val hash: String,
@@ -1603,5 +1674,4 @@ data class MirrorInfo(
     val bytes: Long,
     val lastOpened: Long,
     val granted: Boolean,
-    val reclaimable: Boolean,
 )

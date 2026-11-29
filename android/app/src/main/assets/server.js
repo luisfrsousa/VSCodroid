@@ -98,6 +98,10 @@ const RECOMMENDATIONS_MARKER = 'vscodroid-extension-recommendations';
 // What says the page already starts on the last theme; see the block that adds it.
 const INITIAL_THEME_MARKER = 'vscodroid-initial-theme';
 
+// What says the page already carries the first-layout defaults; see the block that
+// adds them.
+const CONFIGURATION_DEFAULTS_MARKER = 'vscodroid-configuration-defaults';
+
 // The object the app gives the page to post the colour it paints itself with,
 // PAGE_COLOR_OBJECT in VSCodroidWebView.kt; see the block that adds the script.
 const PAGE_COLOR_OBJECT = 'vscodroidPageColor';
@@ -349,10 +353,12 @@ if (!fs.existsSync(rehEntryPoint)) {
     // resolves its own configuration with `userLocale` and `osLocale` hardcoded
     // to "en" and then assigns the result over this variable, before anything
     // reads it, so the value here reaches nothing. The node extension host is
-    // not a way round it either: the server builds that child's environment
-    // through `resolveNLSConfiguration`, which answers `resolvedLanguage: "en"`
-    // without a `languagepacks.json`, so `vscode.env.language` and `vscode.l10n`
-    // stay English there.
+    // not a way round it for the host's own messages: the server builds that
+    // child's environment through `resolveNLSConfiguration`, which answers
+    // `resolvedLanguage: "en"` without a `languagepacks.json`. What an extension
+    // reads through `vscode.env.language` and `vscode.l10n` is another path: the
+    // shipped `extensionHostProcess.js` takes it from `appLanguage`, which the web
+    // client sends (read there, not measured on a device).
     //
     // An extension MANIFEST takes a different path and needs no language pack:
     // `RemoteExtensionsScannerService.scanExtensions` is keyed on the language
@@ -542,6 +548,42 @@ if (!fs.existsSync(rehEntryPoint)) {
         log('error', 'The editor still works; a formatter is just never suggested.');
     }
 
+    // Keep the Chat side bar shut from the first layout.
+    //
+    // The workbench decides which side bars to open once, while it builds its
+    // services, from the configuration it has then. The welcome extension
+    // contributes `workbench.secondarySideBar.defaultVisibility: hidden`, but an
+    // extension's contributed defaults are registered only after the extension
+    // host is up. The browser keeps the defaults registered in one start and
+    // replays them at the next, which is why only the first load of a profile
+    // falls back to upstream's `visibleInWorkspace` and draws the bar for the
+    // seconds until the extension closes it. The construction options'
+    // `configurationDefaults` are registered when the browser's default
+    // configuration is built, before the layout reads the setting (read from the
+    // 1.139.1 bundle, `DefaultConfiguration`'s constructor and its cache of the
+    // registered defaults, against the layout state's AUXILIARYBAR_HIDDEN default).
+    //
+    // The same value the extension contributes, for every device, so where a
+    // device ends up does not change; only when the workbench learns it. A profile
+    // that has a stored layout keeps it, and a value the user or the page already
+    // gave for the key is left alone by the membership test below. The test script
+    // checks this against the extension's own package.json so the two cannot drift.
+    try {
+        const added = extendWorkbenchPage(workbenchHtmlPath, CONFIGURATION_DEFAULTS_MARKER, [
+            '\t\t\t\t\tvar defaults = settings.configurationDefaults || {};',
+            "\t\t\t\t\tif (!Object.prototype.hasOwnProperty.call(defaults, 'workbench.secondarySideBar.defaultVisibility')) {",
+            "\t\t\t\t\t\tdefaults['workbench.secondarySideBar.defaultVisibility'] = 'hidden';",
+            '\t\t\t\t\t}',
+            '\t\t\t\t\tsettings.configurationDefaults = defaults;',
+        ]);
+        if (added) {
+            log('info', 'First-layout defaults given to the workbench page');
+        }
+    } catch (e) {
+        log('error', `Could not add the first-layout defaults: ${e.message}`);
+        log('error', 'The editor still works; the Chat bar shows until the welcome extension closes it.');
+    }
+
     // Start every page load on the theme it is about to show.
     //
     // Two gaps. On every reload, folder switch and cold start the page paints
@@ -634,15 +676,14 @@ if (!fs.existsSync(rehEntryPoint)) {
     // holds until the next page paints, what shows is the window behind the
     // view, so each colour the root is given is also posted to the app, which
     // gives that window the colour and the bars on it icons that read on it
-    // (addPageColorListener in VSCodroidWebView.kt). A theme change rewrites a
-    // style element in the head, so each change to the head reads the
-    // workbench's colours again. So does every change of the window title,
-    // which the workbench makes on each editor switch and change of dirty state,
-    // at the cost of that style read: storage is written on a load's first
-    // reading and then only when what it records changed, and a colour is
-    // posted only when it changed. Taking the colour as the page is left was
-    // tried and is too late: the keyboard starts to go down before the
-    // workbench navigates.
+    // (addPageColorListener in VSCodroidWebView.kt). A theme change adds,
+    // removes, or rewrites a style or link element in the head, so the observer
+    // ignores other head mutations such as window title updates and only reads
+    // the workbench's colours when a stylesheet element changes. Storage is
+    // written on a load's first reading and then only when what it records
+    // changed, and a colour is posted only when it changed. Taking the colour
+    // as the page is left was tried and is too late: the keyboard starts to go
+    // down before the workbench navigates.
     //
     // Twenty folders are kept, the most recently shown, so the record cannot grow
     // into the storage the workbench's sealed secrets share. A window whose
@@ -739,12 +780,26 @@ if (!fs.existsSync(rehEntryPoint)) {
                 '\t\t\t\t\t\tfor (var key in ids) { if (hex.test(info[key])) { colors[ids[key]] = info[key]; } }',
                 '\t\t\t\t\t\tsettings.initialColorTheme = { themeType: type, colors: colors };',
                 '\t\t\t\t\t}',
-                '\t\t\t\t\tvar written;',
-                '\t\t\t\t\tnew MutationObserver(function () {',
+                '\t\t\t\t\tvar written, synced = false;',
+                "\t\t\t\t\tvar tag = function (n) { return n && n.tagName ? String(n.tagName).toUpperCase() : ''; };",
+                "\t\t\t\t\tvar isSheet = function (n) { var t = tag(n); return t === 'STYLE' || t === 'LINK'; };",
+                '\t\t\t\t\tvar affectsTheme = function (mutations) {',
+                '\t\t\t\t\t\tfor (var i = 0; i < mutations.length; i++) {',
+                '\t\t\t\t\t\t\tvar m = mutations[i];',
+                '\t\t\t\t\t\t\tif (!m) { continue; }',
+                "\t\t\t\t\t\t\tif (tag(m.target) === 'STYLE' || (m.type === 'characterData' && tag(m.target && m.target.parentNode) === 'STYLE')) { return true; }",
+                '\t\t\t\t\t\t\tif (m.addedNodes) { for (var j = 0; j < m.addedNodes.length; j++) { if (isSheet(m.addedNodes[j])) { return true; } } }',
+                '\t\t\t\t\t\t\tif (m.removedNodes) { for (var k = 0; k < m.removedNodes.length; k++) { if (isSheet(m.removedNodes[k])) { return true; } } }',
+                '\t\t\t\t\t\t}',
+                '\t\t\t\t\t\treturn false;',
+                '\t\t\t\t\t};',
+                '\t\t\t\t\tnew MutationObserver(function (mutations) {',
+                '\t\t\t\t\t\tif (synced && !affectsTheme(mutations)) { return; }',
                 "\t\t\t\t\t\tvar wb = document.querySelector('.monaco-workbench');",
                 '\t\t\t\t\t\tvar style = wb && getComputedStyle(wb);',
                 "\t\t\t\t\t\tvar now = style ? style.getPropertyValue('--vscode-editor-background').trim() : '';",
                 '\t\t\t\t\t\tif (!now) { return; }',
+                '\t\t\t\t\t\tsynced = true;',
                 '\t\t\t\t\t\tpaint(now);',
                 '\t\t\t\t\t\tvar base = Object.keys(types).filter(function (t) { return wb.classList.contains(t); })[0];',
                 '\t\t\t\t\t\tvar shown = { baseTheme: base, colorInfo: { background: now } };',
@@ -758,7 +813,7 @@ if (!fs.existsSync(rehEntryPoint)) {
                 '\t\t\t\t\t\tvar kept = Object.keys(seen);',
                 '\t\t\t\t\t\tif (kept.length > 20) { delete seen[kept[0]]; }',
                 "\t\t\t\t\t\ttry { localStorage.setItem('vscodroid-folder-themes', JSON.stringify(seen)); } catch (e) { /* full: only the record is lost */ }",
-                '\t\t\t\t\t}).observe(document.head, { childList: true, subtree: true });',
+                '\t\t\t\t\t}).observe(document.head, { childList: true, subtree: true, characterData: true });',
             ];
         });
         if (added) {
@@ -845,12 +900,15 @@ if (!fs.existsSync(rehEntryPoint)) {
         // in their manifests, so without it neither activates at all, for the
         // user's own projects directory just as much as for a device folder.
         '--disable-workspace-trust',
-        // Lets ms-python.python use the proposed APIs its manifest declares. The workbench
-        // strips them from every extension the server does not name, which Microsoft's builds
-        // avoid with a list in product.json, and the extension then fails to activate at its
-        // first read of one (testObserver). Always with an id: the bare flag turns the check
-        // off for every extension.
+        // Lets ms-python.python, ms-toolsai.jupyter, and ms-toolsai.jupyter-renderers use the
+        // proposed APIs their manifests declare. The workbench strips them from every extension the
+        // server does not name, which Microsoft's builds avoid with a list in product.json, failing
+        // activation (testObserver, notebookKernelSource) and dropping notebook static preloads
+        // (contribNotebookStaticPreloads). Always with an id: the bare flag turns the check off
+        // for every extension.
         '--enable-proposed-api', 'ms-python.python',
+        '--enable-proposed-api', 'ms-toolsai.jupyter',
+        '--enable-proposed-api', 'ms-toolsai.jupyter-renderers',
         '--log', LOG_LEVEL
     ];
 
@@ -906,6 +964,30 @@ if (!fs.existsSync(rehEntryPoint)) {
             'musl clients will not resolve names');
     }
 
+    // The process monitor is preloaded into the editor server for the same
+    // reason as dns-proxy.js: this bootstrap is SIGKILLed routinely while the
+    // forked editor server survives and is adopted on the next launch. Running
+    // the monitor in the bootstrap left TMPDIR/vscodroid-processes.json stale
+    // for the rest of an adopted session. Loading it here first proves it
+    // parses without starting a scan (its self-start block gates on
+    // VSCODROID_PROCESS_MONITOR, set only on childEnv), and passing one
+    // `--require=<path>` token keeps process-monitor.js naming the row
+    // server-main.js.
+    // Clear any inherited flag from this process's own environment before
+    // requiring process-monitor.js so the parse check never triggers its
+    // self-start branch inside the bootstrap and creates a second writer.
+    delete process.env.VSCODROID_PROCESS_MONITOR;
+    delete childEnv.VSCODROID_PROCESS_MONITOR;
+    const monitorPath = path.join(SERVER_DIR, 'process-monitor.js');
+    try {
+        require(monitorPath);
+        execArgv.push(`--require=${monitorPath}`);
+        childEnv.VSCODROID_PROCESS_MONITOR = '1';
+    } catch (e) {
+        log('warn', `process-monitor not usable at ${monitorPath} (${e.message}); ` +
+            'process monitoring will be unavailable');
+    }
+
     // platform-fix.js is in NODE_OPTIONS, which is how this process and the
     // server get it, but VS Code deletes NODE_OPTIONS from the extension host's
     // environment before starting it. The extension host takes the server's
@@ -916,7 +998,42 @@ if (!fs.existsSync(rehEntryPoint)) {
     // app before this line runs.
     execArgv.push(`--require=${path.join(SERVER_DIR, 'platform-fix.js')}`);
 
-    const server = fork(serverArgs[0], serverArgs.slice(1), {
+    // Shutting down means the editor server too, and this is the only side that
+    // holds a handle on it.
+    //
+    // ProcessManager sends this SIGTERM, waits GRACEFUL_STOP_TIMEOUT_MS and then
+    // force-kills THIS process; Java's destroyForcibly signals one pid, and
+    // fork() sets no PDEATHSIG, so a child still unwinding when that second
+    // elapsed was left running with no service, no notification and no way for
+    // the user to end it, after a Stop that reported success. Escalating from
+    // here closes it: the timer has to fire inside that window or never, which is
+    // why it is well under the second ProcessManager allows, and
+    // scripts/test-server-bootstrap.js reads that constant and refuses a delay
+    // that is not.
+    //
+    // Registered before fork(), so no Stop can fall between the two. A SIGTERM
+    // before this line ends this process by the default action, with no child
+    // yet; one after it waits in the event loop until this script's synchronous
+    // part has forked the child and written its note. Registered after fork(), a
+    // Stop in between met the default action, which forwards nothing, and left
+    // the child just forked running with no note.
+    //
+    // Unref'd so it cannot hold this process open on its own; the child's exit
+    // handler below calls process.exit long before it matters.
+    let server = null;
+    process.on('SIGTERM', () => {
+        log('info', 'Received SIGTERM, shutting down...');
+        // No child yet: leave with the status the default action gives.
+        if (!server) process.exit(128 + os.constants.signals.SIGTERM);
+        server.kill('SIGTERM');
+        const escalate = setTimeout(() => {
+            log('warn', 'VS Code Server did not exit; sending SIGKILL');
+            server.kill('SIGKILL');
+        }, CHILD_KILL_AFTER_SIGTERM_MS);
+        if (escalate.unref) escalate.unref();
+    });
+
+    server = fork(serverArgs[0], serverArgs.slice(1), {
         env: childEnv,
         execArgv,
         stdio: 'inherit'
@@ -945,15 +1062,6 @@ if (!fs.existsSync(rehEntryPoint)) {
         pid: server.pid, port: PORT, runId: process.env.VSCODROID_SERVER_RUN_ID,
         ...(SOCKET_PATH ? { socketPath: SOCKET_PATH } : {}),
     });
-    try {
-        const tmp = pidFile + '.tmp';
-        fs.writeFileSync(tmp, pidNote);
-        fs.renameSync(tmp, pidFile);
-    } catch (e) {
-        // Not fatal: adoption is an optimisation, and its absence costs a
-        // restart rather than a session.
-        log('warn', 'Could not record the editor server pid: ' + e.message);
-    }
 
     const clearPidFile = () => {
         try {
@@ -967,19 +1075,8 @@ if (!fs.existsSync(rehEntryPoint)) {
         }
     };
 
-    // Start process monitor (non-fatal if it fails)
-    try {
-        const monitor = require(path.join(SERVER_DIR, 'process-monitor.js'));
-        monitor.start();
-    } catch (e) {
-        log('warn', 'Process monitor failed to start: ' + e.message);
-    }
-
-    server.on('error', (err) => {
-        log('error', `Failed to start VS Code Server: ${err.message}`);
-        process.exit(1);
-    });
-
+    // Goes on before the note is written. Node runs it from the event loop, so
+    // it cannot run before this script has written the note it clears.
     server.on('exit', (code, signal) => {
         // A killed child reports code === null and the signal separately, and
         // `code || 0` collapsed that to a clean zero -- so a server killed for
@@ -1002,28 +1099,18 @@ if (!fs.existsSync(rehEntryPoint)) {
         process.exit(code ?? 0);
     });
 
-    // Shutting down means the editor server too, and this is the only side that
-    // holds a handle on it.
-    //
-    // ProcessManager sends this SIGTERM, waits GRACEFUL_STOP_TIMEOUT_MS and then
-    // force-kills THIS process; Java's destroyForcibly signals one pid, and
-    // fork() sets no PDEATHSIG, so a child still unwinding when that second
-    // elapsed was left running with no service, no notification and no way for
-    // the user to end it, after a Stop that reported success. Escalating from
-    // here closes it: the timer has to fire inside that window or never, which is
-    // why it is well under the second ProcessManager allows, and
-    // scripts/test-server-bootstrap.js reads that constant and refuses a delay
-    // that is not.
-    //
-    // Unref'd so it cannot hold this process open on its own; the child's exit
-    // handler above calls process.exit long before it matters.
-    process.on('SIGTERM', () => {
-        log('info', 'Received SIGTERM, shutting down...');
-        server.kill('SIGTERM');
-        const escalate = setTimeout(() => {
-            log('warn', 'VS Code Server did not exit; sending SIGKILL');
-            server.kill('SIGKILL');
-        }, CHILD_KILL_AFTER_SIGTERM_MS);
-        if (escalate.unref) escalate.unref();
+    try {
+        const tmp = pidFile + '.tmp';
+        fs.writeFileSync(tmp, pidNote);
+        fs.renameSync(tmp, pidFile);
+    } catch (e) {
+        // Not fatal: adoption is an optimisation, and its absence costs a
+        // restart rather than a session.
+        log('warn', 'Could not record the editor server pid: ' + e.message);
+    }
+
+    server.on('error', (err) => {
+        log('error', `Failed to start VS Code Server: ${err.message}`);
+        process.exit(1);
     });
 }

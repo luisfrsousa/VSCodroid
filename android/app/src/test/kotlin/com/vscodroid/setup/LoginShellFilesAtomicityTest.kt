@@ -28,12 +28,13 @@ import java.lang.reflect.InvocationTargetException
  * The setup files that were still written straight to their destination:
  * `.bash_profile`, `.tmux.conf`, `~/.ssh/config` and the welcome README.
  *
- * All four are guarded by their own existence and all are reached only from
- * `runSetupLocked`, which `isFirstRun()` gates on versionName or versionCode:
- * no per-launch repair reads any of those paths, and `repairTruncatedSetupFiles`
- * covers `.bashrc` and settings.json alone. `writeText` creates and truncates
- * before writing a byte, so a write that failed left a file that satisfied the
- * guard for the life of the install, and one Retry tap cemented it.
+ * All four are guarded by their own existence and all are reached from
+ * `runSetupLocked`, which `isFirstRun()` gates on versionName or versionCode.
+ * The per-launch `repairTruncatedSetupFiles` writes the three dotfiles only
+ * through a link whose file has gone, and never reads what is in them.
+ * `writeText` creates and truncates before writing a byte, so a write that
+ * failed left a file that satisfied the guard for the life of the install, and
+ * one Retry tap cemented it.
  *
  * For the two shell files what that costs is confined to INTERACTIVE LOGIN
  * shells, which is what a tmux window is: they read `.bash_profile` and never
@@ -43,8 +44,8 @@ import java.lang.reflect.InvocationTargetException
  * through `BASH_ENV`) are unaffected, and `PROJECTS_DIR` still arrives through
  * the process environment.
  *
- * For `~/.ssh/config` it costs every clone, fetch and push over ssh: the file is
- * what `GIT_SSH_COMMAND` passes with `-F`, and the Termux ssh resolves `~` to
+ * For `~/.ssh/config` it costs every clone, fetch and push over ssh: a truncated
+ * file is still readable, so `GIT_SSH_COMMAND` passes it with `-F`, and the Termux ssh resolves `~` to
  * its own compiled-in prefix, so without the absolute `IdentityFile` and
  * `UserKnownHostsFile` it looks for the key in a directory this app cannot read.
  * The welcome README costs a greeting, which is why it warns rather than throws.
@@ -247,5 +248,52 @@ class LoginShellFilesAtomicityTest {
         invoke("createWelcomeProject")
 
         assertEquals("user project instructions", welcome.readText())
+    }
+
+    /** The three setup files and the name each one's file has in a dotfiles folder. */
+    private fun linkedFiles() = mapOf(bashProfile to "bash_profile", tmuxConf to "tmux.conf", sshConfig to "ssh_config")
+
+    /**
+     * A person who keeps these files in a dotfiles folder links them into the home directory, and a link
+     * whose file has gone (a branch checked out without it) reads as absent, so setup writes it. The app's
+     * text goes where the link points and the link stays: the rename used to land on the link and replace
+     * it with a copy, which ssh, tmux and every login shell then read while the person's own file came
+     * back beside it unread.
+     */
+    @Test
+    fun `setup's files are written where a link to nothing points and the links stay`() {
+        val dotfiles = File(filesDir, "projects/dotfiles").apply { mkdirs() }
+        assertTrue(sshConfig.parentFile!!.mkdirs(), "could not stage the .ssh directory")
+        for ((link, name) in linkedFiles()) Files.createSymbolicLink(link.toPath(), File(dotfiles, name).toPath())
+
+        for (writer in listOf("createBashProfile", "createTmuxConf", "setupSshDefaults")) invoke(writer)
+
+        for (link in linkedFiles().keys) {
+            assertTrue(Files.isSymbolicLink(link.toPath()), "${link.name} was replaced by a copy")
+        }
+        assertTrue(File(dotfiles, "bash_profile").readText().contains(". \"\$HOME/.bashrc\""))
+        assertTrue(File(dotfiles, "tmux.conf").readText().contains("set -g mouse on"))
+        assertTrue(
+            File(dotfiles, "ssh_config").readText().contains("IdentityFile ${filesDir.absolutePath}/home/.ssh/id_ed25519"),
+        )
+    }
+
+    /**
+     * The same links once the folder they point into has gone too. Making that folder again would undo a
+     * move the person made, so nothing is written and the links stay, and setup carries on: a throw here
+     * would stop it on every update for as long as the folder is away.
+     */
+    @Test
+    fun `setup leaves links into a folder that has gone as they are and carries on`() {
+        assertTrue(sshConfig.parentFile!!.mkdirs(), "could not stage the .ssh directory")
+        val gone = File(filesDir, "projects/dotfiles")
+        for ((link, name) in linkedFiles()) Files.createSymbolicLink(link.toPath(), File(gone, name).toPath())
+
+        for (writer in listOf("createBashProfile", "createTmuxConf", "setupSshDefaults")) invoke(writer)
+
+        for (link in linkedFiles().keys) {
+            assertTrue(Files.isSymbolicLink(link.toPath()), "${link.name} was replaced by a copy")
+        }
+        assertFalse(gone.exists(), "the folder the person moved was made again")
     }
 }

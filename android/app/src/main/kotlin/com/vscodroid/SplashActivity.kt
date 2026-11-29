@@ -16,6 +16,7 @@ import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import androidx.core.view.doOnLayout
 import androidx.core.widget.NestedScrollView
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -37,12 +38,24 @@ import com.vscodroid.webview.hasKeptPageColor
 import com.vscodroid.webview.keepStartColor
 import com.vscodroid.webview.lastPageColor
 import com.vscodroid.webview.readSavedPageColor
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import android.widget.Toast
 import com.vscodroid.service.NodeService
+import com.vscodroid.util.AppNotices
 import androidx.core.content.edit
+
+/**
+ * The action of the intent by which the Toolchains screen sends a tap on Install here while setup
+ * has not finished: the splash screen tells the person that the install waits for them to ask again.
+ *
+ * An action and not an extra. This screen is exported, and reading one extra unparcels the whole
+ * bundle another app sent with its intent, which up to Android 12 throws on a class this app does
+ * not have.
+ */
+internal const val ACTION_INSTALL_WAITS_FOR_SETUP = "com.vscodroid.action.INSTALL_WAITS_FOR_SETUP"
 
 @SuppressLint("CustomSplashScreen")
 class SplashActivity : AppCompatActivity() {
@@ -52,6 +65,21 @@ class SplashActivity : AppCompatActivity() {
     private var downloadQueue = mutableListOf<String>()
     private var currentDownloadIndex = -1
     private var cancelled = false
+
+    private companion object {
+        /**
+         * A first-run download queue is running in this process, from [startDownloads] to
+         * [endDownloadQueue].
+         *
+         * The picker counts as answered only where the queue ends, and the queue outlives its
+         * screen. A splash made again meanwhile (a font size, language or display size change, or a
+         * launch after Back) found the picker unanswered and offered it over downloads still in
+         * flight, where a second Continue started a second queue. Process-wide and in memory only,
+         * so a process that ends mid-queue still offers the picker at its next start.
+         */
+        @Volatile
+        var downloadQueueRunning = false
+    }
 
     /**
      * The picker's cards while the picker is the screen on show, and null in
@@ -85,8 +113,28 @@ class SplashActivity : AppCompatActivity() {
      */
     private var stopped = false
 
+    // The Toolchains screen sent the person here from a tap on Install ([ACTION_INSTALL_WAITS_FOR_SETUP]),
+    // and they have not been told yet that the install was not carried over.
+    private var installWaitsNotice = false
+
     /** [launchMain] was asked while [stopped]; [onStart] runs it when the user is back. */
     private var launchPending = false
+
+    /**
+     * Play wanted its cellular-data question put for the pack in flight while this screen was
+     * [stopped], so the question waits for the next [onStart]: its window takes the foreground,
+     * and put from a stopped screen it lands over whatever the person moved to, or is refused as
+     * a start from the background with nothing said and never asked again. Taken back by any
+     * other status of that pack, which means the question was answered elsewhere or is moot, and
+     * by [onDestroy], where a screen that will not start again ends the pack instead.
+     */
+    private var confirmationDeferred = false
+
+    /**
+     * The setup hold a first run took ahead of its launch repairs, until a setup
+     * run takes it over ([runSetupWithRetry]) or the launch gives it back.
+     */
+    private var heldThroughRepairs = false
 
     // Progress UI refs (only valid after setContentView to progress layout)
     private val progressRows = mutableMapOf<String, ProgressRow>()
@@ -101,166 +149,224 @@ class SplashActivity : AppCompatActivity() {
         // Before super.onCreate(), as the call it replaces required.
         drawBehindSystemBars()
         super.onCreate(savedInstanceState)
+        // Once, on the screen the tap made: one made again in its place (a turn, a font size) carries
+        // the same intent, and a notice still up is handed on to it by AppNotices.
+        installWaitsNotice = savedInstanceState == null && intent?.action == ACTION_INSTALL_WAITS_FOR_SETUP
         // The colour the editor last showed, for the window this screen and the
         // setup it hosts are drawn on; see lastPageColor.
         paintWindow(lastPageColor(this))
 
         val setup = FirstRunSetup(this)
 
-        // Always validate tool symlinks: Android changes nativeLibraryDir
-        // path on every reinstall, which breaks absolute symlinks in usr/bin/.
-        //
-        // These touch the filesystem on the main thread at launch. Letting one
-        // throw would crash the app before it ever draws, leaving a launch loop
-        // with no explanation. What survives a failure here is degraded rather
-        // than dead (tools missing from PATH, a stale terminal profile), and
-        // logcat is the only trace, so keep the message specific.
-        //
-        // Guarded one at a time rather than as a block, because they share
-        // nothing but the launch they run in and a single catch made the first
-        // failure cost all of them. The likeliest thrower is not last: writing
-        // .npmrc is a certainty on the first launch after any reinstall, because
-        // its contents name nativeLibraryDir and that path is new every time, and
-        // a full disk turns that write into an exception. Behind it sat the
-        // repair that repoints git and the Claude Code wrapper at the directory
-        // the app has just moved to, and the reclaim of SAF mirrors whose
-        // permission the user withdrew, the only pass here that gives disk back.
-        // A full disk therefore stopped its own remedy, and did it again on every
-        // launch.
-        repair("tool symlinks") { setup.setupToolSymlinks() }
-        repair("git core") { setup.setupGitCore() }
-        repair("the git CA bundle") { setup.setupGitCaBundle() }
-        repair("the OpenSSL configuration") { setup.setupOpensslConfig() }
-        repair("the ripgrep symlink") { setup.setupRipgrepVscodeSymlink() }
-        repair("the Copilot aliases") { setup.setupCopilotAndroidAliases() }
-        // Before the three below, all of which extend .bashrc only when it
-        // already exists. An install broken by an older release carries a
-        // truncated one, and every writer skipped it because it was there;
-        // this clears and rewrites it so the appenders have something whole
-        // to append to. It is confined to evidence that cannot be a user's
-        // own edit, see the method for where that line is drawn.
-        repair("the truncated-file repair") { setup.repairTruncatedSetupFiles() }
-        repair("the npm wrappers") { setup.createNpmWrappers() }
-        repair("the toolchain env sourcing") { setup.ensureToolchainEnvSourcing() }
-        repair("the prompt block") { setup.ensurePromptFix() }
-        repair("the startup directory guard") { setup.ensureStartupDirGuard() }
-        // The same commands for shells that never read .bashrc. Outside the
-        // three above rather than inside them: it writes its own file whole, so
-        // it neither needs a .bashrc to exist nor leaves anything behind in one.
-        repair("the non-interactive shell env") { setup.createBashEnvFile() }
-        // Beside the shell writers rather than inside them: pip.conf is its own
-        // file with its own format, and it has to be reconciled every launch so a
-        // changed wheelhouse URL reaches a device already installed.
-        repair("the pip configuration") { setup.ensurePipConfig() }
-        // Ahead of the settings refresh, which writes the preload's LD_PRELOAD
-        // line only when this file is there. That guard is what keeps the line
-        // from ever standing alone (a preload the linker cannot find kills
-        // every terminal rather than degrading one); the order is what gets
-        // the file and the line in the same launch. A same-version reinstall
-        // runs no extraction, so with the two reversed the first build carrying
-        // the library would put the file down after the refresh had looked, and
-        // the line would wait for the launch after.
-        repair("the exec preload") { setup.ensureExecPreload() }
-        repair("the native library paths in settings.json") { setup.updateSettingsNativeLibPaths() }
-        // Beside the other idempotent repairs, for the same reason they are
-        // here: it can disappear between launches. This one because it is
-        // reachable from outside the app by some routes, and wiped by Clear
-        // Data, not because the app moved it.
-        repair("the projects directory") { setup.ensureProjectsDir() }
-        // Immediately after it, because it points AT it. The link was written
-        // once, at first run, behind a guard that follows it -- so a projects
-        // directory deleted from outside the app left `~/projects` dangling,
-        // reading as present to every check, until the next app update. The
-        // terminal starts there.
-        repair("the projects symlink") { setup.createStorageSymlinks() }
-        // A toolchain keeps the manifest it was installed with, so a
-        // packaging fix never reaches an install that already exists. This
-        // gives those binaries back the execute bit they should have had.
-        // It returns immediately, the walk itself runs on the toolchain
-        // I/O thread, because the trees involved have thousands of files
-        // and this block is on the main thread.
-        //
-        // applicationContext, not this, and that is not a style choice: the
-        // walk it submits runs on the toolchain I/O thread over thousands of
-        // files, and this Activity finishes for MainActivity moments later, so
-        // handing it our own Context keeps a finished Activity, its Window and
-        // its ContextImpl reachable for the whole walk -- exactly while the
-        // editor, the WebView renderer and Node are all starting. Every
-        // ToolchainManager built in this file passes applicationContext for the
-        // same reason; ToolchainActivity and AndroidBridge already did.
-        //
-        // The Context is only half of it, and this line is the half that needs
-        // nothing else: it hands the manager no callback, so there is no closure
-        // to name this screen. Where there is one, in [startDownloads], the
-        // closure holds this screen strongly on purpose, because it is the only
-        // thing that advances the queue; [endDownloadQueue] is what bounds that
-        // retention.
-        repair("the toolchain repair pass") { ToolchainManager(applicationContext).repairInstalledToolchains() }
-        // Finish earlier committed removals and orphan metadata cleanup. Ordinary
-        // copies survive revoked permissions because terminals may still write to them.
-        repair("the SAF mirror reclaim") { SafStorageManager(this).reclaimRevokedMirrors() }
+        // The file repairs, one block that a first run runs off the main thread.
+        fun repairFiles() {
+            // Always validate tool symlinks: Android changes nativeLibraryDir
+            // path on every reinstall, which breaks absolute symlinks in usr/bin/.
+            //
+            // These touch the filesystem at launch, on an I/O thread (below).
+            // Letting one throw would crash the
+            // app, leaving a launch loop with no explanation. What survives a
+            // failure here is degraded rather than dead (tools missing from PATH, a
+            // stale terminal profile), and logcat is the only trace, so keep the
+            // message specific.
+            //
+            // Guarded one at a time rather than as a block, because they share
+            // nothing but the launch they run in and a single catch made the first
+            // failure cost all of them. The likeliest thrower is not last: writing
+            // .npmrc is a certainty on the first launch after any reinstall, because
+            // its contents name nativeLibraryDir and that path is new every time, and
+            // a full disk turns that write into an exception. Behind it sat the
+            // repair that repoints git and the Claude Code wrapper at the directory
+            // the app has just moved to, and the reclaim of SAF mirrors whose
+            // permission the user withdrew, the only pass here that gives disk back.
+            // A full disk therefore stopped its own remedy, and did it again on every
+            // launch.
+            repair("tool symlinks") { setup.setupToolSymlinks() }
+            repair("git core") { setup.setupGitCore() }
+            repair("the git CA bundle") { setup.setupGitCaBundle() }
+            repair("the OpenSSL configuration") { setup.setupOpensslConfig() }
+            repair("the ripgrep symlink") { setup.setupRipgrepVscodeSymlink() }
+            repair("the Copilot aliases") { setup.setupCopilotAndroidAliases() }
+            // Before the three below, all of which extend .bashrc only when it
+            // already exists. An install broken by an older release carries a
+            // truncated one, and every writer skipped it because it was there;
+            // this clears and rewrites it so the appenders have something whole
+            // to append to. It is confined to evidence that cannot be a user's
+            // own edit, see the method for where that line is drawn. It also
+            // writes the file a dotfile link names when that file has gone.
+            repair("the truncated-file repair") { setup.repairTruncatedSetupFiles() }
+            repair("the npm wrappers") { setup.createNpmWrappers() }
+            repair("the toolchain env sourcing") { setup.ensureToolchainEnvSourcing() }
+            repair("the prompt block") { setup.ensurePromptFix() }
+            repair("the startup directory guard") { setup.ensureStartupDirGuard() }
+            // The same commands for shells that never read .bashrc. Outside the
+            // three above rather than inside them: it writes its own file whole, so
+            // it neither needs a .bashrc to exist nor leaves anything behind in one.
+            repair("the non-interactive shell env") { setup.createBashEnvFile() }
+            // Beside the shell writers rather than inside them: pip.conf is its own
+            // file with its own format, and it has to be reconciled every launch so a
+            // changed wheelhouse URL reaches a device already installed.
+            repair("the pip configuration") { setup.ensurePipConfig() }
+            // Ahead of the settings refresh, which writes the preload's LD_PRELOAD
+            // line only when this file is there. That guard is what keeps the line
+            // from ever standing alone (a preload the linker cannot find kills
+            // every terminal rather than degrading one); the order is what gets
+            // the file and the line in the same launch. A same-version reinstall
+            // runs no extraction, so with the two reversed the first build carrying
+            // the library would put the file down after the refresh had looked, and
+            // the line would wait for the launch after.
+            repair("the exec preload") { setup.ensureExecPreload() }
+            repair("the native library paths in settings.json") { setup.updateSettingsNativeLibPaths() }
+            // Beside the other idempotent repairs, for the same reason they are
+            // here: it can disappear between launches. This one because it is
+            // reachable from outside the app by some routes, and wiped by Clear
+            // Data, not because the app moved it.
+            repair("the projects directory") { setup.ensureProjectsDir() }
+            // Immediately after it, because it points AT it. The link was written
+            // once, at first run, behind a guard that follows it -- so a projects
+            // directory deleted from outside the app left `~/projects` dangling,
+            // reading as present to every check, until the next app update. The
+            // terminal starts there.
+            repair("the projects symlink") { setup.createStorageSymlinks() }
+        }
 
-        if (!setup.isFirstRun()) {
-            // The interpreter ships in the APK and every install replaces it,
-            // while its runtime and stdlib are extracted only when [isFirstRun]
-            // sees a changed versionName, versionCode, or lastUpdateTime. If the
-            // runtime in filesDir ever falls out of step with the packaged
-            // interpreter, "not first run" still has work to do.
-            // The check is two directory listings; the work it gates is 23 MB, so
-            // it runs off the main thread and holds this activity open while it
-            // does: lifecycleScope is cancelled the moment we finish for
-            // MainActivity.
-            if (setup.pythonRuntimeNeedsWork()) {
-                Logger.i(tag, "Bundled Python changed since the last extraction; reconciling")
-                showSplashLayout()
-                findViewById<TextView>(R.id.statusText).text = getString(R.string.status_updating_python)
-                lifecycleScope.launch {
-                    withContext(Dispatchers.IO) { setup.reconcilePythonRuntime() }
-                    continueAfterSetup()
+        // The rest, as another block; its returns end the launch, as they did.
+        fun continueAfterRepairs() {
+            // A toolchain keeps the manifest it was installed with, so a
+            // packaging fix never reaches an install that already exists. This
+            // gives those binaries back the execute bit they should have had.
+            // It returns immediately, the walk itself runs on the toolchain
+            // I/O thread, because the trees involved have thousands of files
+            // and this block is on the main thread.
+            //
+            // applicationContext, not this, and that is not a style choice: the
+            // walk it submits runs on the toolchain I/O thread over thousands of
+            // files, and this Activity finishes for MainActivity moments later, so
+            // handing it our own Context keeps a finished Activity, its Window and
+            // its ContextImpl reachable for the whole walk -- exactly while the
+            // editor, the WebView renderer and Node are all starting. Every
+            // ToolchainManager built in this file passes applicationContext for the
+            // same reason; ToolchainActivity and AndroidBridge already did.
+            //
+            // The Context is only half of it, and this line is the half that needs
+            // nothing else: it hands the manager no callback, so there is no closure
+            // to name this screen. Where there is one, in [startDownloads], the
+            // closure holds this screen strongly on purpose, because it is the only
+            // thing that advances the queue; [endDownloadQueue] is what bounds that
+            // retention.
+            repair("the toolchain repair pass") { ToolchainManager(applicationContext).repairInstalledToolchains() }
+            // Finish earlier committed removals and orphan metadata cleanup. Ordinary
+            // copies survive revoked permissions because terminals may still write to them.
+            repair("the SAF mirror reclaim") { SafStorageManager(this).reclaimRevokedMirrors() }
+
+            if (!setup.isFirstRun()) {
+                // The interpreter ships in the APK and every install replaces it,
+                // while its runtime and stdlib are extracted only when [isFirstRun]
+                // sees a changed versionName, versionCode, or lastUpdateTime. If the
+                // runtime in filesDir ever falls out of step with the packaged
+                // interpreter, "not first run" still has work to do.
+                // The check is two directory listings; the work it gates is 23 MB, so
+                // it runs off the main thread and holds this activity open while it
+                // does: lifecycleScope is cancelled the moment we finish for
+                // MainActivity.
+                if (setup.pythonRuntimeNeedsWork()) {
+                    Logger.i(tag, "Bundled Python changed since the last extraction; reconciling")
+                    showSplashLayout()
+                    findViewById<TextView>(R.id.statusText).text = getString(R.string.status_updating_python)
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.IO) { setup.reconcilePythonRuntime() }
+                        continueAfterSetup()
+                    }
+                    return
                 }
+                Logger.i(tag, "Not first run, setup is already behind this launch")
+                continueAfterSetup()
                 return
             }
-            Logger.i(tag, "Not first run, setup is already behind this launch")
-            continueAfterSetup()
+
+            showSplashLayout()
+            val statusText = findViewById<TextView>(R.id.statusText)
+            val progressBar = findViewById<ProgressBar>(R.id.progressBar)
+            progressBar.isIndeterminate = true
+
+            if (setup.getPreviousVersionCode() > 0) {
+                statusText.text = getString(R.string.status_updating_app)
+            }
+
+            // A colour is kept once the workbench first shows one, so none is kept on
+            // the first start after an update from a build that kept none, and setup
+            // then runs for a minute on the dark window whatever the editor's theme.
+            // Only with a port remembered: a fresh install, or one after Clear storage,
+            // has no workbench storage to read either.
+            if (!hasKeptPageColor(this)) {
+                val port = PortFinder.rememberedPort(this)
+                if (port > 0) {
+                    colorProbe = readSavedPageColor(this, port) { color ->
+                        colorProbe?.destroy()
+                        colorProbe = null
+                        if (color != null) showSavedPageColor(color)
+                    }
+                }
+            }
+
+            // Named rather than assigned inline, so [onDestroy] can hand back exactly
+            // this closure and nobody else's.
+            val sink: (String, Int) -> Unit = { message, percent ->
+                statusText.post {
+                    applySetupProgress(statusText, progressBar, message, percent)
+                }
+            }
+            progressSink = sink
+            // After onResume on a first run, which had no sink to attach then.
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                FirstRunSetup.attachProgress(sink)
+            }
+
+            runSetupWithRetry(setup, statusText, progressBar)
+        }
+
+        // Every launch puts the splash up and repairs off the main thread. None skips the repairs:
+        // what they mend can change while the process lives (a certificate authority installed in
+        // Android Settings, a shell file a person edits), and the service keeps the process alive.
+        if (setup.isFirstRun()) {
+            showFirstRunSplash(setup)
+            startFirstRunRepairs(::repairFiles, ::continueAfterRepairs)
             return
         }
+        showLaunchSplash()
+        startLaunchRepairs(::repairFiles, ::continueAfterRepairs)
+    }
 
-        showSplashLayout()
-        val statusText = findViewById<TextView>(R.id.statusText)
-        val progressBar = findViewById<ProgressBar>(R.id.progressBar)
-
-        if (setup.getPreviousVersionCode() > 0) {
-            statusText.text = getString(R.string.status_updating_app)
+    /**
+     * The launch repairs of an ordinary launch: [files] on an I/O thread under the
+     * splash, then [after] on this one, as on a first run.
+     */
+    private fun startLaunchRepairs(files: () -> Unit, after: () -> Unit) {
+        lifecycleScope.launch {
+            repairFilesOffMain(Dispatchers.IO, files, after) { !isFinishing && !isDestroyed }
         }
+    }
 
-        // A colour is kept once the workbench first shows one, so none is kept on
-        // the first start after an update from a build that kept none, and setup
-        // then runs for a minute on the dark window whatever the editor's theme.
-        // Only with a port remembered: a fresh install, or one after Clear storage,
-        // has no workbench storage to read either.
-        if (!hasKeptPageColor(this)) {
-            val port = PortFinder.rememberedPort(this)
-            if (port > 0) {
-                colorProbe = readSavedPageColor(this, port) { color ->
-                    colorProbe?.destroy()
-                    colorProbe = null
-                    if (color != null) showSavedPageColor(color)
+    /**
+     * The launch repairs of a first run: [files] on an I/O thread, then [after]
+     * on this one ([repairFilesOffMain]). The setup hold is taken here, while the
+     * activity is starting, because the platform refuses a foreground service
+     * start from an app the user left more than a few seconds before, and the
+     * repairs take longer than that on a slow phone; [runSetupWithRetry] takes it
+     * over, and a launch that ends without a setup run gives it back here.
+     */
+    private fun startFirstRunRepairs(files: () -> Unit, after: () -> Unit) {
+        heldThroughRepairs = holdProcessForSetup()
+        lifecycleScope.launch {
+            try {
+                repairFilesOffMain(Dispatchers.IO, files, after) { !isFinishing && !isDestroyed }
+            } finally {
+                if (heldThroughRepairs) {
+                    heldThroughRepairs = false
+                    releaseSetupHold()
                 }
             }
         }
-
-        // Named rather than assigned inline, so [onDestroy] can hand back exactly
-        // this closure and nobody else's.
-        val sink: (String, Int) -> Unit = { message, percent ->
-            runOnUiThread {
-                statusText.text = message
-                progressBar.progress = percent
-            }
-        }
-        progressSink = sink
-        setup.onProgress = sink
-
-        runSetupWithRetry(setup, statusText, progressBar)
     }
 
     /**
@@ -272,10 +378,10 @@ class SplashActivity : AppCompatActivity() {
      * which, and the next line of the log was whatever the app did after
      * skipping the rest.
      *
-     * Swallowing is still deliberate. Every one of these runs on the main thread
-     * before the first frame, and a throw that escapes here crashes the app
-     * before it draws, which is a launch loop with no explanation. Degraded is
-     * the acceptable outcome; dead is not.
+     * Swallowing is still deliberate. A throw that escapes here, on the I/O
+     * thread of the file repairs or on the main thread of the rest, crashes
+     * the app, which is a launch loop with no explanation. Degraded is the
+     * acceptable outcome; dead is not.
      */
     private fun repair(what: String, action: () -> Unit) {
         try {
@@ -299,9 +405,37 @@ class SplashActivity : AppCompatActivity() {
      * unpadded.
      */
     private fun showSplashLayout() {
+        // Already the screen when a first run put it up ahead of the launch
+        // repairs: laid out again, the bar would start over.
+        if (findViewById<View>(R.id.splashRoot) != null) return
         setContentView(R.layout.activity_splash)
         findViewById<View>(R.id.splashRoot).padForSystemBars()
         tintSplashText()
+    }
+
+    /**
+     * The splash as the first-run branch of [onCreate] sets it up, the text and
+     * the bar included, for the launch repairs to run under. Only existing
+     * strings: the update line on an upgrade, the layout's own text on a fresh
+     * install.
+     */
+    private fun showFirstRunSplash(setup: FirstRunSetup) {
+        showSplashLayout()
+        findViewById<ProgressBar>(R.id.progressBar).isIndeterminate = true
+        if (setup.getPreviousVersionCode() > 0) {
+            findViewById<TextView>(R.id.statusText).text = getString(R.string.status_updating_app)
+        }
+    }
+
+    /**
+     * The splash an ordinary launch waits under while its repairs run off the
+     * main thread: the icon, the name and a moving bar. No status line, since the
+     * layout's own says files are being extracted and none are.
+     */
+    private fun showLaunchSplash() {
+        showSplashLayout()
+        findViewById<ProgressBar>(R.id.progressBar).isIndeterminate = true
+        findViewById<TextView>(R.id.statusText).text = ""
     }
 
     /**
@@ -343,14 +477,20 @@ class SplashActivity : AppCompatActivity() {
         startForegroundService(
             Intent(this, NodeService::class.java).apply { action = NodeService.ACTION_HOLD }
         )
+        SetupHolds.taken()
         true
     } catch (e: Exception) {
         Logger.w(tag, "Could not hold the process for setup: ${e.message}")
         false
     }
 
-    /** Gives that hold back. Plain [startService]: the service is already up. */
+    /**
+     * Gives that hold back, to the service only when no other holder in this
+     * process still needs it ([SetupHolds]). Plain [startService]: the service
+     * is already up.
+     */
     private fun releaseSetupHold() {
+        if (!SetupHolds.givenBack()) return
         try {
             startService(
                 Intent(this, NodeService::class.java).apply {
@@ -367,6 +507,8 @@ class SplashActivity : AppCompatActivity() {
         statusText: TextView,
         progressBar: ProgressBar
     ) {
+        // The hold a first run took ahead of its repairs, kept until this run ends.
+        val heldEarlier = heldThroughRepairs.also { heldThroughRepairs = false }
         lifecycleScope.launch {
             // Held across the unpack, and only across it. Until this existed the
             // process wrote 810 MiB with no started component behind it, so a
@@ -401,6 +543,7 @@ class SplashActivity : AppCompatActivity() {
                 setup.runSetup { held = holdProcessForSetup() }
             } finally {
                 if (held) releaseSetupHold()
+                if (heldEarlier) releaseSetupHold()
             }
             when (result) {
                 FirstRunSetup.SetupResult.SUCCESS -> {
@@ -463,6 +606,7 @@ class SplashActivity : AppCompatActivity() {
                 // Reset UI and retry
                 statusText.text = getString(R.string.extracting_message)
                 progressBar.visibility = View.VISIBLE
+                progressBar.isIndeterminate = true
                 progressBar.progress = 0
                 // Extraction is about to run again, so the reason the flag
                 // exists is back.
@@ -502,8 +646,9 @@ class SplashActivity : AppCompatActivity() {
      *
      * The re-read exists for that one screen; [ToolchainActivity] re-reads in its
      * own `onStart` for the same reason. Reading here costs one small JSON file and
-     * only while the picker is up. It also runs a [launchMain] that was asked while
-     * the user was away.
+     * only while the picker is up. It also shows the notices held while the user
+     * was away, runs a [launchMain] that was asked meanwhile, and puts Play's
+     * cellular-data question if it was asked meanwhile ([confirmationDeferred]).
      */
     override fun onStart() {
         super.onStart()
@@ -511,18 +656,49 @@ class SplashActivity : AppCompatActivity() {
         ToolchainManager(applicationContext).let {
             pickerAdapter?.setInstalled(it.getInstalledToolchains(), it.installedLabels())
         }
+        // Before the launch held while the user was away: a notice raised meanwhile goes on a
+        // dialog now, and the launch then waits for it rather than finishing the screen under it.
+        AppNotices.flush(this)
         if (launchPending) {
             launchPending = false
             launchMain()
+        }
+        if (confirmationDeferred) {
+            confirmationDeferred = false
+            askForCellularConfirmation()
+        }
+    }
+
+    // A paused screen can return without another onStart.
+    override fun onResume() {
+        super.onResume()
+        progressSink?.let { FirstRunSetup.attachProgress(it) }
+        // From here and not from onStart or onCreate: a screen counts as started only once onStart
+        // has returned, and until then a text too long for a toast is cut to a toast now and kept
+        // as a dialog for a later start, which a setup that ends first never reaches.
+        if (installWaitsNotice) {
+            installWaitsNotice = false
+            AppNotices.showNotice(this, R.string.toolchain_install_after_setup)
         }
     }
 
     override fun onStop() {
         stopped = true
+        FirstRunSetup.detachProgress(progressSink)
         super.onStop()
     }
 
     override fun onDestroy() {
+        // A question kept for a start this screen will not have. The platform marks the screen
+        // destroyed before it calls this, so handleDownloadState reads the question as one it
+        // cannot put, ends the pack and moves the queue on; left waiting, the queue stopped on it
+        // for good. First, so a queue that ends here gives back the listener released below.
+        if (confirmationDeferred) {
+            confirmationDeferred = false
+            downloadQueue.getOrNull(currentDownloadIndex)?.let {
+                handleDownloadState(it, AssetPackStatus.REQUIRES_USER_CONFIRMATION, 0)
+            }
+        }
         // A Play completion installs the current pack and advances the queue even
         // after this screen leaves. The queue releases the listener and callback when done.
         toolchainManager?.unregisterListenerIfIdle()
@@ -543,6 +719,7 @@ class SplashActivity : AppCompatActivity() {
         progressSink = null
         colorProbe?.destroy()
         colorProbe = null
+        AppNotices.drop(this, carry = true)
         super.onDestroy()
     }
 
@@ -568,7 +745,10 @@ class SplashActivity : AppCompatActivity() {
      *
      * Asking on every launch rather than only after setup costs nothing on an
      * install that answered the picker, because answering it is what writes the
-     * preference: both the Continue and the Skip buttons call [markPickerShown].
+     * preference: Skip and a Continue with nothing new to fetch call
+     * [markPickerShown] at once, and a Continue that starts downloads leaves it to
+     * [endDownloadQueue], with [downloadQueueRunning] keeping the picker down in
+     * this process until then.
      * An upgrade is unaffected either way, since a new versionName or versionCode
      * makes `isFirstRun()` true and that route already passed through here.
      *
@@ -610,6 +790,7 @@ class SplashActivity : AppCompatActivity() {
     }
 
     private fun shouldShowPicker(): Boolean {
+        if (downloadQueueRunning) return false
         val prefs = getSharedPreferences("vscodroid", MODE_PRIVATE)
         return !prefs.getBoolean("toolchain_picker_shown", false)
     }
@@ -668,10 +849,15 @@ class SplashActivity : AppCompatActivity() {
                 adapter.getSelectedPackNames(),
                 ToolchainManager(applicationContext).getInstalledToolchains(),
             )
-            markPickerShown()
             if (selected.isEmpty()) {
+                markPickerShown()
                 launchMain()
             } else {
+                // Not answered yet: the downloads that follow live in this process, which can end
+                // before they do, and the packs behind the one in flight would then be lost with
+                // nothing offering them again. The picker is marked answered where the queue ends
+                // ([endDownloadQueue]), so a process that dies in between shows it at the next start,
+                // while a splash made again in this process meanwhile does not ([downloadQueueRunning]).
                 startDownloads(selected)
             }
         }
@@ -698,6 +884,9 @@ class SplashActivity : AppCompatActivity() {
         downloadQueue = packNames.toMutableList()
         currentDownloadIndex = -1
         cancelled = false
+        // Before the first pack is asked for: a refusal reports on this thread and can end the
+        // queue before [downloadNext] returns.
+        downloadQueueRunning = true
         progressRows.clear()
 
         // Build progress rows for each toolchain
@@ -739,7 +928,6 @@ class SplashActivity : AppCompatActivity() {
         // on the callback arriving; here everything does.
         manager.onStateChange = { packName, status, percent, why, _ ->
             runOnUiThread {
-                handleDownloadState(packName, status, percent)
                 // The row has space for one word and the reason is a sentence, so
                 // it is said here rather than squeezed in there. Without it the
                 // queue moves on and the only record of WHY is in logcat.
@@ -750,11 +938,20 @@ class SplashActivity : AppCompatActivity() {
                 // rule as ToolchainActivity, which gates its own Toast on the
                 // screen being started; the test on it is weaker here because
                 // this screen never comes back, so there is nothing to defer to.
+                //
+                // Before handleDownloadState, never after it. The pack that settles
+                // last ends the queue in there, and the end of the queue starts the
+                // editor and finishes this screen, so a reason asked for afterwards
+                // met a finishing screen and was dropped: one toolchain ticked on a
+                // full disk flashed "Failed" and the editor opened with nothing said.
+                // A reason too long for a toast is a dialog on this screen, and
+                // [launchMain] waits for it to be closed.
                 val reason =
                     if (isFinishing || isDestroyed) null else reasonToAnnounce(why, alreadySaid)
                 if (reason != null) {
-                    Toast.makeText(this, getString(reason.message), Toast.LENGTH_LONG).show()
+                    AppNotices.showNotice(this, getString(reason.message), Toast.LENGTH_LONG)
                 }
+                handleDownloadState(packName, status, percent)
             }
         }
         manager.registerListener()
@@ -865,6 +1062,8 @@ class SplashActivity : AppCompatActivity() {
      * one uninstalled.
      */
     private fun endDownloadQueue() {
+        markPickerShown()
+        downloadQueueRunning = false
         toolchainManager?.unregisterListener()
         toolchainManager?.onStateChange = null
     }
@@ -935,14 +1134,18 @@ class SplashActivity : AppCompatActivity() {
         // only where the queue ends, this destroyed screen and its whole view
         // hierarchy stay in Play Core's process-wide registry for the life of the
         // process. ToolchainActivity defers the question to its next onStart
-        // instead; here there is no next onStart, since launchMain finishes this
-        // screen for good.
+        // instead; a screen that is gone has no next onStart, since launchMain
+        // finishes this screen for good. One that is only stopped does, and the
+        // question waits for it ([confirmationDeferred]).
         //
         // Losing the pack is the lesser half of that trade, and it is recoverable:
         // ToolchainActivity's poll picks up a pack still sitting in this status
         // and puts the question itself.
         val unaskable = status == AssetPackStatus.REQUIRES_USER_CONFIRMATION &&
             (isFinishing || isDestroyed)
+        // A question kept for the next start is about this pack waiting on it; any other status
+        // of the pack means it was answered elsewhere or no longer matters.
+        if (status != AssetPackStatus.REQUIRES_USER_CONFIRMATION) confirmationDeferred = false
 
         when (status) {
             AssetPackStatus.DOWNLOADING, AssetPackStatus.TRANSFERRING -> {
@@ -964,12 +1167,10 @@ class SplashActivity : AppCompatActivity() {
                 if (unaskable) {
                     row.statusText.text = getString(R.string.progress_failed)
                     showResult(row.statusText, R.color.colorError, row.nameText.text.toString())
+                } else if (stopped) {
+                    confirmationDeferred = true
                 } else {
-                    try {
-                        toolchainManager?.showConfirmationDialog(this)
-                    } catch (e: Exception) {
-                        Logger.e(tag, "Failed to show confirmation dialog", e)
-                    }
+                    askForCellularConfirmation()
                 }
             }
             // Anything else ends this pack without installing it, with one
@@ -1020,6 +1221,19 @@ class SplashActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Puts Play's cellular-data question, from a screen that is in front: from
+     * [handleDownloadState] when the question arrives on a started screen, and from [onStart] for
+     * one [confirmationDeferred] kept.
+     */
+    private fun askForCellularConfirmation() {
+        try {
+            toolchainManager?.showConfirmationDialog(this)
+        } catch (e: Exception) {
+            Logger.e(tag, "Failed to show confirmation dialog", e)
+        }
+    }
+
 
 
     // -- Navigation --
@@ -1046,11 +1260,17 @@ class SplashActivity : AppCompatActivity() {
         // whatever they are doing, and the finish() below closed the task with nothing
         // started. [onStart] runs this again when they come back.
         val away = !gone && stopped
+        // A dialog on this screen is a notice too long for a toast, most often why a toolchain
+        // the queue just ended on could not be installed, and the finish() below takes it down
+        // with the screen, read or not. The editor starts when the person closes it instead.
+        val held = !gone && !away && AppNotices.afterDialog(this) { launchMain() }
         if (gone) {
             Logger.i(tag, "The splash screen is gone; not launching the editor behind the user")
         } else if (away) {
             Logger.i(tag, "The splash screen is in the background; the editor starts when it returns")
             launchPending = true
+        } else if (held) {
+            Logger.i(tag, "A notice is on the splash screen; the editor starts when it is closed")
         } else {
             startActivity(Intent(this, MainActivity::class.java).apply {
                 data = intent?.data
@@ -1072,7 +1292,7 @@ class SplashActivity : AppCompatActivity() {
         // Those are floor numbers. The devices this project exists for have a
         // busier system server than an idle emulator does.
         publishToolchainShortcut()
-        if (!gone && !away) finish()
+        if (!gone && !away && !held) finish()
     }
 
     /**
@@ -1102,7 +1322,9 @@ class SplashActivity : AppCompatActivity() {
      *    filesDir/usr not yet extracted, and install a toolchain over a base
      *    that is not there. Publishing from launchMain() -- the one funnel every
      *    completed startup passes through -- means the shortcut cannot exist
-     *    before the setup it needs.
+     *    before the first setup. It does outlive an update, whose setup runs
+     *    again, which is why ToolchainActivity hands an install asked for
+     *    before that setup has finished back here.
      *
      * Re-pushed on every launch on purpose: it is how an install that predates
      * this change gains the shortcut, and how the label follows a locale change.
@@ -1277,4 +1499,63 @@ internal fun setupFailureMessage(context: Context, failure: FirstRunSetup.Failur
     failure == null -> context.getString(R.string.error_setup_failed)
     failure.step.isBlank() -> context.getString(R.string.error_setup_failed) + "\n" + failure.detail
     else -> context.getString(R.string.error_setup_failed_at, failure.step, failure.detail)
+}
+
+internal fun applySetupProgress(
+    statusText: TextView,
+    progressBar: ProgressBar,
+    message: String,
+    percent: Int,
+) {
+    statusText.text = message
+    progressBar.isIndeterminate = percent <= 0
+    progressBar.progress = percent
+}
+
+/**
+ * The launch repairs of every launch: [files] on [io], so that the main thread
+ * stays free to draw the splash and answer a touch however long they take, then
+ * [after] back on the caller's thread if [alive] still says so. [files] is plain
+ * file work and does not stop for a cancellation; one that comes meanwhile is
+ * seen when it returns, and nothing after it runs. The next launch repairs, and
+ * on a first run sets up, from the start.
+ */
+internal suspend fun repairFilesOffMain(
+    io: CoroutineDispatcher,
+    files: () -> Unit,
+    after: () -> Unit,
+    alive: () -> Boolean,
+) {
+    withContext(io) { oneLaunchRepairAtATime(files) }
+    if (alive()) after()
+}
+
+private val launchRepairs = Any()
+
+/**
+ * Runs [repairs] while no other launch in this process runs its own. On the
+ * main thread two launches' repairs could never overlap; they run off it now,
+ * and a second Splash meanwhile (a re-creation, or MainActivity handing
+ * a launch back) would run the same `.bashrc` appenders at once, where one's
+ * read and the other's later write drop a block.
+ */
+internal fun oneLaunchRepairAtATime(repairs: () -> Unit) = synchronized(launchRepairs) { repairs() }
+
+/**
+ * The holds this process's Splash instances have on NodeService for setup.
+ * The service keeps a single hold that any release ends, so a release is passed
+ * on only by the last holder. Main thread only, as every caller is.
+ */
+internal object SetupHolds {
+    private var holders = 0
+
+    fun taken() {
+        holders++
+    }
+
+    /** Whether that was the last hold, so that the service's should go. */
+    fun givenBack(): Boolean {
+        holders = (holders - 1).coerceAtLeast(0)
+        return holders == 0
+    }
 }

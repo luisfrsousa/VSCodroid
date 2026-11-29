@@ -97,6 +97,12 @@ if [ ! -d "$RUBY_USR/bin" ]; then
     echo "  ERROR: no bin directory in the ruby package at $RUBY_USR/bin" >&2
     exit 1
 fi
+for launcher in ruby irb gem bundle bundler rake; do
+    if [ ! -f "$RUBY_USR/bin/$launcher" ]; then
+        echo "  ERROR: required Ruby launcher missing: $RUBY_USR/bin/$launcher" >&2
+        exit 1
+    fi
+done
 for src in "$RUBY_USR/bin"/*; do
     [ -f "$src" ] || [ -L "$src" ] || continue
     cp -L "$src" "$PACK_ASSETS/usr/bin/$(basename "$src")"
@@ -180,13 +186,23 @@ echo ""
 echo "Stripping unnecessary files..."
 BEFORE_SIZE=$(du -sk "$PACK_ASSETS/usr" | cut -f1)
 
-# Strip gem cache, doc, ri
+# What RubyGems keeps beside each installed gem and never loads: the gem's own
+# documentation and test suite at the gem's root, the .gem archives under
+# cache/, and generated rdoc and ri under gems/<abi>/doc. Only at those roots.
+# A match by name at any depth also took code that lives in a directory of that
+# name: test-unit's lib/test, so `require "test/unit"` raised LoadError;
+# rdoc's lib/rdoc/ri, which RDoc::RI autoloads its driver from and irb's
+# documentation dialog reaches; rbs's lib/rbs/test; and bundler's
+# templates/newgem/test and spec, which `bundle gem --test` writes from.
+RUBY_GEMS="$PACK_ASSETS/usr/lib/ruby/gems"
 find "$PACK_ASSETS/usr/lib/ruby" -path "*/cache/*.gem" -delete 2>/dev/null || true
-find "$PACK_ASSETS/usr/lib/ruby" -type d -name "doc" -exec rm -rf {} + 2>/dev/null || true
-find "$PACK_ASSETS/usr/lib/ruby" -type d -name "ri" -exec rm -rf {} + 2>/dev/null || true
-# Strip test directories
-find "$PACK_ASSETS/usr/lib/ruby" -type d \( -name "test" -o -name "tests" -o -name "spec" \) -exec rm -rf {} + 2>/dev/null || true
-# Strip man pages if any leaked through
+for gem_dir in "$RUBY_GEMS"/*/gems/*/; do
+    rm -rf "${gem_dir}doc" "${gem_dir}test" "${gem_dir}tests" "${gem_dir}spec"
+done
+rm -rf "$RUBY_GEMS"/*/doc
+# Man pages, at any depth. That includes lib/ruby/<version>/bundler/man, the
+# manual `bundle help <command>` prints when there is no man command, as on a
+# phone; without it bundle help prints its shorter usage summary instead.
 find "$PACK_ASSETS/usr" -type d -name "man" -exec rm -rf {} + 2>/dev/null || true
 
 AFTER_SIZE=$(du -sk "$PACK_ASSETS/usr" | cut -f1)
@@ -280,6 +296,15 @@ OWNED_PATHS="\"usr/include/ruby-$RUBY_MINOR\""
 for doc in "$PACK_ASSETS"/usr/share/doc/*/; do
     [ -d "$doc" ] && OWNED_PATHS+=",\"usr/share/doc/$(basename "$doc")\""
 done
+RUBY_GEM_DIRS=()
+for dir in "$PACK_ASSETS"/usr/lib/ruby/gems/*; do
+    if [ -d "$dir" ]; then RUBY_GEM_DIRS+=("$dir"); fi
+done
+if [ "${#RUBY_GEM_DIRS[@]}" -ne 1 ]; then
+    echo "ERROR: expected exactly one RubyGems ABI directory in the Ruby pack" >&2
+    exit 1
+fi
+RUBY_GEM_ABI="${RUBY_GEM_DIRS[0]##*/}"
 cat > "$PACK_ASSETS/toolchain_ruby.json" << EOF
 {
     "name": "ruby",
@@ -288,7 +313,7 @@ cat > "$PACK_ASSETS/toolchain_ruby.json" << EOF
     "binaries": $BINARIES,
     "env": {
         "GEM_HOME": "\$HOME/.gem/ruby",
-        "GEM_PATH": "\$HOME/.gem/ruby:\$FILESDIR/usr/lib/ruby/gems",
+        "GEM_PATH": "\$HOME/.gem/ruby:\$FILESDIR/usr/lib/ruby/gems/$RUBY_GEM_ABI",
         "RUBYLIB": "\$FILESDIR/usr/lib/ruby/$RUBY_MINOR:\$FILESDIR/usr/lib/ruby/$RUBY_MINOR/aarch64-linux-android",
         "RUBYOPT": "-rrubygems"
     },

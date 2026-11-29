@@ -212,11 +212,11 @@ workbench page, so anything running in that page's own realm can call them direc
 extension cannot: it runs in the web extension host, which does not see objects added by
 `addJavascriptInterface`. Extensions reach the bridge over the BroadcastChannel relay
 that `MainActivity.injectBridgeRelay` opens, and that relay dispatches a hand-written
-list of **17** command names. Grep `d.cmd ===` in `MainActivity.kt` for the current set:
+list of **19** command names. Grep `d.cmd ===` in `MainActivity.kt` for the current set:
 
-> `clearCaches`, `generateBugReport`, `generateSshKey`, `getRecentFolders`,
-> `getSshPublicKey`, `getStorageBreakdown`, `getUiScale`, `listSafMirrors`,
-> `listSshKeys`, `openExternalUrl`, `openFolderPicker`, `openRecentFolder`,
+> `clearCaches`, `generateBugReport`, `generateSshKey`, `getPhantomProcessRestriction`,
+> `getRecentFolders`, `getSshPublicKey`, `getStorageBreakdown`, `getUiScale`, `listSafMirrors`,
+> `listSshKeys`, `openDeveloperOptions`, `openExternalUrl`, `openFolderPicker`, `openRecentFolder`,
 > `openToolchainSettings`, `reclaimSafMirror`, `setUiScale`, `showAboutDialog`,
 > `toggleExtraKeyRow`
 
@@ -247,9 +247,9 @@ made through `addJavascriptInterface` does not return to JavaScript until the Ko
 method has finished, and the relay makes its calls from the workbench page's own main
 frame, so the thread it holds is the one the editor renders and takes input on.
 `getStorageBreakdown`, `listSafMirrors`, `reclaimSafMirror` and `clearCaches` all walk
-directory trees before they can answer, and the app's own extracted tree is around 800 MB
-before a project is opened (`BuildConfig.EXTRACTED_ASSET_BYTES`, computed at build time
-from `assets/`, so measure it rather than quoting this figure); answered inline they froze
+directory trees before they can answer, and the app's own extracted tree can be hundreds of megabytes
+before a project is opened (`BuildConfig.EXTRACTED_ASSET_BYTES` is computed at build time
+from `assets/`); answered inline they froze
 the workbench for the length of the walk, and no `WebViewRenderProcessClient` is installed
 anywhere, so nothing detected it.
 
@@ -467,7 +467,7 @@ fun getStorageBreakdown(authToken: String, replyId: String): String
 //
 // TAKES AS LONG AS THE DISK. Every figure is a directory walk and "total" walks
 // filesDir again on top, so on an install carrying the extracted server tree
-// (~800 MB before a project is opened) this runs for far longer than a relay
+// this runs for far longer than a relay
 // hop, which is why it does not answer where the caller waits. See the note at
 // the head of this section.
 
@@ -491,10 +491,11 @@ fun listSafMirrors(authToken: String, replyId: String): String
 // return is an immediate refusal and starts no work.
 // Posted data: ordinary local copies of device folders, largest first.
 // [{"hash":"abc123def456","name":"MyProject","bytes":N,
-//   "lastOpened":1700000000,"granted":true,"reclaimable":false}]
+//   "lastOpened":1700000000,"granted":true}]
 // name and a non-zero lastOpened are absent after the recent entry is removed.
-// reclaimable remains false for compatibility. A snapshot cannot prove that
-// direct filesystem writes will not add unique files before removal commits.
+// Every ordinary copy requires explicit destructive confirmation via
+// reclaimSafMirror(..., force = true): a snapshot cannot prove that direct
+// filesystem writes will not add unique files before removal commits.
 // Revoked permissions do not remove ordinary copies or their sync records.
 // Sizing walks every copy; call asynchronously. Discarded entries are not listed.
 
@@ -689,6 +690,9 @@ fun generateSshKey(authToken: String, comment: String): String
 // `existed` appears ONLY on the reuse path -- absent, not false, on a fresh
 // generation. It is the only way to tell "a key was made for you, upload it"
 // from "you already had one": publicKey looks identical either way.
+// Returned `publicKey` omits any trailing comment (returning "<type> <key>",
+// matching getSshPublicKey and listSshKeys), while ~/.ssh/id_ed25519.pub on disk
+// retains its comment.
 //
 // ANSWERED INLINE, unlike the four disk-walking commands, so it holds the
 // page's main thread until ssh-keygen exits. Bounded rather than open ended:
@@ -702,9 +706,10 @@ fun generateSshKey(authToken: String, comment: String): String
 
 @JavascriptInterface
 fun getSshPublicKey(authToken: String): String
-// Reads ~/.ssh/id_ed25519.pub. Returns "" if there is no such file --
-// empty string is also what a refused token returns, so it is not evidence
-// that the key is missing.
+// Reads ~/.ssh/id_ed25519.pub and returns "<type> <key>" with any trailing
+// comment stripped (matching generateSshKey and listSshKeys), or "" when the
+// file is missing, cannot be read, or the token is refused (so "" alone is not
+// evidence that the key is missing).
 
 @JavascriptInterface
 fun listSshKeys(authToken: String): String
@@ -725,7 +730,7 @@ fun listSshKeys(authToken: String): String
 #### Toolchain Control
 
 `ToolchainRegistry.available` is the source for what these can name. It lists Ruby,
-Java 25 and C/C++, and nothing else.
+Java 25, C/C++ and Codex.
 
 ```kotlin
 @JavascriptInterface
@@ -761,6 +766,20 @@ fun openToolchainSettings(authToken: String)
 // "VSCodroid: Manage Toolchains". The launcher long-press shortcut that
 // SplashActivity.publishToolchainShortcut publishes is the other route.
 // ToolchainActivity is still not exported, so those two are all of them.
+
+@JavascriptInterface
+fun getPhantomProcessRestriction(authToken: String): String
+// {"state":"on"|"off"|"unknown","sdk":N}. Reads the phantom process feature flag
+// from Settings.Global and from its persist.sys.fflag.override property; "off" when
+// either says false, "unknown" when neither can be read. "off" below Android 12.
+// Relay command `getPhantomProcessRestriction`; the saf-bridge extension exposes it
+// as `vscodroid.phantomRestrictionState` for the process monitor (this fork).
+
+@JavascriptInterface
+fun openDeveloperOptions(authToken: String): String
+// Opens Developer options, or About phone while they are locked. Answers
+// "developer", "about" or "". Relay command `openDeveloperOptions`, exposed by the
+// saf-bridge extension as `vscodroid.openDeveloperOptions` (this fork).
 ```
 
 #### About
@@ -769,6 +788,15 @@ fun openToolchainSettings(authToken: String)
 @JavascriptInterface
 fun showAboutDialog(authToken: String)
 // Shows the native About dialog with version info, licenses, and links
+```
+
+#### Full Screen
+
+```kotlin
+@JavascriptInterface
+fun setFullScreen(authToken: String, on: Boolean)
+// Hides or shows the status and navigation bars and keeps the choice for the next launch.
+// Called by the page's own full screen request (View > Toggle Full Screen), not by extensions
 ```
 
 #### Extra Key Row
@@ -798,20 +826,13 @@ This is VS Code's built-in protocol. VSCodroid uses it as-is (no modifications n
 | `/version`                | GET    | Answered before the token check, which is what makes it the readiness probe |
 | `/vscode-remote-resource` | GET    | Serve workspace files to web client          |
 
-**There is no `/healthz` on any install, and there is no longer a stub that serves one.**
-This table listed the route for a long time. The only thing that ever answered it was a
-fallback server in `assets/server.js`, which bound the port when
-`vscode-reh/out/server-main.js` was missing and answered 200 to every path, `/version`
-included: a broken install reported a healthy start and put a page telling the user to run
-two shell scripts in front of them. The bootstrap now logs the missing entry point and
-exits 1, so the port stays unbound, the readiness poll fails, and the failure is reported
-as one. A probe of `/healthz` gets whatever the REH server does with an unknown route.
+**There is no `/healthz` on any install, and there is no longer a stub that serves one.** This table listed the route for a long time. The only thing that ever answered it was a fallback server in `assets/server.js`, which bound the port when `vscode-reh/out/server-main.js` was missing and answered 200 to every path, `/version` included: a broken install reported a healthy start and put a page telling the user to run two shell scripts in front of them. The bootstrap now logs the missing entry point and exits 1. The port is the app's own `EditorGateway`, bound before anything is started, and with no editor server selected it answers every connection with 503, so the readiness poll fails and the failure is reported as one. A probe of `/healthz` gets whatever the REH server does with an unknown route.
 
 ### 3.2 WebSocket Connection
 
 | Endpoint                 | Description                                    |
 | ------------------------ | ---------------------------------------------- |
-| `ws://localhost:PORT/ws` | Main RPC channel between web client and server |
+| `ws://127.0.0.1:PORT/ws` | Main RPC channel between web client and server |
 
 **Protocol**: VS Code's `IExtHostRpcProtocol`, binary-framed messages with JSON-RPC semantics.
 
@@ -881,10 +902,7 @@ Added by `server.js` itself, not passed from Kotlin:
   APPLICATION-scoped key the server owns, `extensions.verifySignature`, does take effect
   from it. Only a key that is APPLICATION-scoped *and* read by the workbench cannot be
   defaulted there. See `Environment.getMachineSettingsPath`.
-- `--enable-proposed-api ms-python.python`: the workbench strips the proposed APIs an
-  extension declares unless the server names it, and the Python extension, which declares
-  nine, then fails to activate at its first read of one (`testObserver`). The id is the
-  point: the flag with no id turns the check off for every extension on the phone.
+- `--enable-proposed-api` for `ms-python.python`, `ms-toolsai.jupyter` and `ms-toolsai.jupyter-renderers`, one flag per id: the workbench strips the proposed APIs an extension declares unless the server names it. The Python extension, which declares nine, then fails to activate at its first read of one (`testObserver`). Without theirs the Jupyter extensions fail the same way (`notebookKernelSource`), which leaves the kernel picker empty, and the workbench drops their notebook static preloads (`contribNotebookStaticPreloads`). The ids are the point: the flag with no id turns the check off for every extension on the phone.
 
 ⚠️ **An argument not handled explicitly by `server.js` is dropped silently.** Adding a flag to
 the Kotlin command line and expecting the editor server to see it is the trap here,

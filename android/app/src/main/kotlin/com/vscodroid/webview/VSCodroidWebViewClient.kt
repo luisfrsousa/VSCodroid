@@ -41,23 +41,25 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.io.SequenceInputStream
 import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.URI
 import java.net.URISyntaxException
 import java.net.URL
 import java.net.URLDecoder
+import java.nio.file.Files
+import java.nio.file.Paths
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import android.annotation.SuppressLint
 import androidx.core.net.toUri
 
 /**
  * The directories this app publishes to content rendered inside the WebView,
- * whatever folder is open. [resourceRootsInForce] adds the open folder to them.
+ * whatever folder is open. [workspaceResourceRootsInForce] adds the open folder to them.
  *
- * Resolved once and handed in as plain strings rather than being derived from a
- * Context inside the client: a WebViewClient lives as long as the WebView
- * holding it, and the Context available where it is constructed is the
- * Activity's.
+ * Resolved by [ResourceRules], once per main-frame navigation, and read by the
+ * interceptor as plain strings rather than derived from a Context per request.
  *
  * Canonicalised here so that [resolveWebviewResource] compares two paths in the
  * same form. That function resolves the request before testing it, so a root
@@ -70,21 +72,154 @@ import androidx.core.net.toUri
  * is that nothing here needs to know, which is what keeps this correct when the
  * layout underneath changes. A root that cannot be canonicalised is dropped,
  * costing that root its resources and granting nothing.
+ *
+ * So is a root that overlaps one of [sensitive], tested as [workspaceRootOrNull]
+ * tests the open folder, after canonicalising. The projects folder is the one that
+ * can: [Environment.getProjectsDir] follows `~/projects` when it cannot see shared
+ * storage, and reads the link's target by its name, as written and one link deep, so
+ * a `~/.claude/projects` or a `projects` that is itself a link to `~/.ssh` passed
+ * that test and was published whole. The other way round counts too: a credential such as
+ * `~/.npmrc` that is a link into the projects folder or a device folder's copy puts a location
+ * that must stay unreadable inside that root, which is then left out, and the warning names the
+ * link, never where it points.
  */
-internal fun publishedResourceRoots(context: Context): List<String> = listOf(
-    // Built-in extensions ship inside the server tree, so this is what
-    // markdown preview, the notebook renderers and Simple Browser load their
-    // own assets from.
-    Environment.getServerDir(context),
-    // Installed and bundled extensions.
-    Environment.getExtensionsDir(context),
-    // The two places a workspace normally lives. Kept here as well as arriving
-    // through the open-folder supplier, because that supplier answers nothing
-    // until the first navigation completes, and resources requested during that
-    // first load would otherwise be refused.
-    Environment.getProjectsDir(context),
-    Environment.getSafMirrorsDir(context),
-).mapNotNull(::canonicalOrNull)
+private fun filterPublishedRoots(
+    context: Context,
+    candidates: List<String>,
+    sensitive: List<String>,
+): List<String> = candidates.mapNotNull(::canonicalOrNull).filter { root ->
+    val overlapping = sensitive.firstOrNull { overlaps(root, it) } ?: return@filter true
+    // Named as the app knows it, `~/.npmrc` and not where that link points, which is the person's own path,
+    // also when the overlap was found under the data directory's other name.
+    val name = sensitiveLocationNames(context)
+        .firstOrNull { sensitiveForms(it).flatMap(::dataDirectorySpellings).contains(overlapping) }
+        ?.replaceFirst(Environment.getHomeDir(context), "~") ?: overlapping
+    Logger.w("WebViewClient", "Not published as a resource root, it overlaps $name, which must stay unreadable: $root")
+    false
+}
+
+/**
+ * The app-owned directories (built-in server assets and installed extensions) that stay
+ * published to webviews even after the workbench reports the exact open workspace folders.
+ */
+internal fun staticResourceRoots(
+    context: Context,
+    sensitive: List<String> = sensitiveLocations(context),
+): List<String> = filterPublishedRoots(
+    context,
+    listOf(
+        // Built-in extensions ship inside the server tree, so this is what
+        // markdown preview, the notebook renderers and Simple Browser load their
+        // own assets from.
+        Environment.getServerDir(context),
+        // Installed and bundled extensions.
+        Environment.getExtensionsDir(context),
+    ),
+    sensitive,
+)
+
+internal fun publishedResourceRoots(
+    context: Context,
+    sensitive: List<String> = sensitiveLocations(context),
+): List<String> = filterPublishedRoots(
+    context,
+    listOf(
+        Environment.getServerDir(context),
+        Environment.getExtensionsDir(context),
+        // The two places a workspace normally lives. Used only as a fallback before the
+        // workbench publishes its active workspace folder list on initial load.
+        Environment.getProjectsDir(context),
+        Environment.getSafMirrorsDir(context),
+    ),
+    sensitive,
+)
+
+/**
+ * What [publishedResourceRoots] and [staticResourceRoots] publish and what
+ * [sensitiveLocations] refuses, as of the last main-frame navigation. Both entry
+ * points of the interceptor read this one holder, and
+ * [VSCodroidWebViewClient.onPageStarted] marks it stale via [refresh].
+ *
+ * Per navigation rather than once per screen, because both follow links a person can
+ * make or remove at any time. Resolved lazily on the interceptor's off-main thread
+ * rather than on the main thread during Activity startup or `onPageStarted`, so
+ * filesystem stat and canonicalization calls never trigger main-thread disk I/O
+ * while still ensuring the first request of every navigation sees fresh rules.
+ */
+class ResourceRules private constructor(
+    private val resolveSnapshot: () -> Snapshot,
+    @Suppress("UNUSED_PARAMETER") snapshotMarker: Unit,
+) {
+    internal data class Snapshot(
+        val roots: List<String>,
+        val staticRoots: List<String>,
+        val sensitive: List<String>,
+    )
+
+    internal constructor(resolve: () -> Pair<List<String>, List<String>>) : this(
+        {
+            val (published, refused) = resolve()
+            Snapshot(roots = published, staticRoots = published, sensitive = refused)
+        },
+        Unit,
+    )
+
+    private val generation = AtomicLong(1L)
+    private val resolveLock = Any()
+
+    @Volatile
+    private var resolvedGeneration = 0L
+
+    @Volatile
+    private var cached = Snapshot(emptyList(), emptyList(), emptyList())
+
+    internal fun current(): Snapshot {
+        val target = generation.get()
+        if (resolvedGeneration >= target) return cached
+        synchronized(resolveLock) {
+            val latest = generation.get()
+            if (resolvedGeneration >= latest) return cached
+            val next = resolveSnapshot()
+            cached = next
+            resolvedGeneration = latest
+            return next
+        }
+    }
+
+    val roots: List<String>
+        get() = current().roots
+
+    val staticRoots: List<String>
+        get() = current().staticRoots
+
+    val sensitive: List<String>
+        get() = current().sensitive
+
+    fun refresh() {
+        generation.incrementAndGet()
+    }
+
+    companion object {
+        /** The rules for [context]'s directories. */
+        fun of(context: Context) = ResourceRules(
+            {
+                val sensitive = sensitiveLocations(context)
+                val staticRoots = staticResourceRoots(context, sensitive)
+                val workspaceDefaults = filterPublishedRoots(
+                    context,
+                    listOf(Environment.getProjectsDir(context), Environment.getSafMirrorsDir(context)),
+                    sensitive,
+                )
+                Snapshot(
+                    roots = staticRoots + workspaceDefaults,
+                    staticRoots = staticRoots,
+                    sensitive = sensitive,
+                )
+            },
+            Unit,
+        )
+    }
+}
 
 /**
  * What the interceptor decided about one webview resource request.
@@ -140,18 +275,21 @@ internal fun resourceOutcome(path: String, resourceRoots: List<String>): Resourc
  */
 internal fun resolveWebviewResource(requestedPath: String, roots: List<String>): File? {
     val canonical = canonicalOrNull(requestedPath) ?: return null
-    // The server's run note holds the key that authenticates its listener, and it
-    // sits under the server root. Refused by name rather than by path because a
-    // name needs no context; a workspace file of that name is not worth serving.
     if (!resourcePathIsPublished(canonical, roots)) return null
-    // Compared with the separator appended: a root's name is also a prefix of
-    // its siblings' names, and creating such a sibling is within reach of
-    // anything running in the extension host.
     return File(canonical)
 }
 
-private fun resourcePathIsPublished(path: String, roots: List<String>): Boolean =
-    path.substringAfterLast('/') != EDITOR_PID_FILE && roots.any { path.startsWith("$it/") }
+private fun resourcePathIsPublished(path: String, roots: List<String>): Boolean {
+    val name = path.substringAfterLast('/')
+    // The server's run note and its temporary copy hold the listener's key under
+    // the server root. Refused by name rather than by path because a
+    // name needs no context; a workspace file of that name is not worth serving.
+    return name != EDITOR_PID_FILE && name != "$EDITOR_PID_FILE.tmp" &&
+        // Compared with the separator appended: a root's name is also a prefix of
+        // its siblings' names, and creating such a sibling is within reach of
+        // anything running in the extension host.
+        roots.any { path.startsWith("$it/") }
+}
 
 internal fun openResourceFile(file: File, roots: List<String>): FileInputStream {
     try {
@@ -189,30 +327,113 @@ internal fun openResourceFile(file: File, roots: List<String>): FileInputStream 
  * The locations that must not be readable through a resource request, whatever
  * folder happens to be open.
  *
- * Canonicalised once here rather than on every request, which is what lets
- * [workspaceRootOrNull] take them as a precondition instead of resolving them
- * itself.
+ * Canonicalised once per resolution ([ResourceRules.refresh]) rather than on every
+ * request, which is what lets [workspaceRootOrNull] take them as a precondition
+ * instead of resolving them itself.
+ *
+ * Each one under both names of the data directory ([dataDirectorySpellings]), after
+ * canonicalising, because a link written with the other name canonicalises to it.
+ * Every Context getter answers `/data/user/0/<package>`, while a person or a workspace
+ * file in a cloned repository can write `/data/data/<package>`, and this repository's
+ * measurements disagree on whether canonicalisation makes the two one on a device
+ * (separate mounts on API 36 and 37 emulators, see `FirstRunSetup`; resolved to
+ * `/data/data` on API 33, see `StorageManager.pruneTemporaryBytecode`). Where it does
+ * not, `/data/data/<package>/files/home` overlapped nothing here by prefix and passed as
+ * a workspace root, which serves the ssh key, the key that opens the sealed extension
+ * secrets and the WebView's own stores. Holding both names refuses it either way.
+ *
+ * A name that is a link to something that does not exist yet counts at the place the link
+ * leads to as well ([sensitiveForms]), because the first write through it creates the file
+ * there.
  */
-internal fun sensitiveLocations(context: Context): List<String> {
-    val home = Environment.getHomeDir(context)
-    return (
-        listOf(
-            Environment.getConnectionTokenPath(context),
-            Environment.getSshDir(context),
-            // The key that opens the sealed extension secrets, and the WebView's own stores, which
-            // hold what it seals.
-            context.noBackupFilesDir.path,
-            File(context.dataDir, "app_webview_vscodroid").path,
-            File(context.dataDir, "shared_prefs").path,
-            File(context.dataDir, "databases").path,
-            File(context.cacheDir, "webview_vscodroid").path,
-        ) + CREDENTIAL_PATHS_IN_HOME.map { "$home/$it" }
-    ).mapNotNull(::canonicalOrNull)
+internal fun sensitiveLocations(context: Context): List<String> =
+    sensitiveLocationNames(context).flatMap(::sensitiveForms).flatMap(::dataDirectorySpellings).distinct()
+
+/**
+ * Where [name] counts as the credential: its canonical path and, when it is a link that points at
+ * nothing yet, the place the link leads to.
+ *
+ * `File.canonicalPath` of such a link answers the link's own path (measured on API 29 and 36), so
+ * a `~/.npmrc` linked to a dotfiles repository's `npmrc` before the first login looked clear of the
+ * projects folder, and the first `npm login` then wrote the token through the link into a folder
+ * that was served. A link that resolves is its target's canonical path already, and a name that
+ * does not exist is itself; a link made after the rules were resolved counts from the next page
+ * load ([ResourceRules]).
+ */
+private fun sensitiveForms(name: String): List<String> {
+    val own = canonicalOrNull(name) ?: return emptyList()
+    return listOfNotNull(own, danglingDestination(own))
 }
 
-/** Where the tools a developer signs in with keep their tokens, under the home directory. */
+/**
+ * Follows [canonical], a link [File.getCanonicalPath] could not follow, to where it leads: through a
+ * chain of such links, a relative target read against the link's own (canonical) folder, up to the
+ * kernel's own limit of forty. Null for a path that is not a link, for a cycle, and for anything
+ * that cannot be read: the caller then keeps the link's own path, which is what it had before.
+ */
+private fun danglingDestination(canonical: String): String? {
+    try {
+        var current = canonical
+        var destination: String? = null
+        repeat(MAX_LINK_HOPS) {
+            val link = Paths.get(current)
+            if (!Files.isSymbolicLink(link)) return destination
+            val target = Files.readSymbolicLink(link)
+            val next = if (target.isAbsolute) target.toString() else File(File(current).parentFile, target.toString()).path
+            current = canonicalOrNull(next) ?: return null
+            destination = current
+        }
+    } catch (_: Exception) {
+        // An unreadable link or a name the platform cannot spell: no destination, the link's own path stands.
+    }
+    return null
+}
+
+private const val MAX_LINK_HOPS = 40
+
+/**
+ * [path] and, inside an app's data directory, the same place under its other name:
+ * `/data/user/<n>/<package>` and `/data/data/<package>` swapped, the way
+ * `SafStorageManager.mirrorNamesForPaths` reads a mirror path. `/data/data` names user
+ * 0's directory, so for another user the second name is not this process's own data (not
+ * measured with a second user); among the refusals it can only refuse more.
+ */
+@SuppressLint("SdCardPath")
+internal fun dataDirectorySpellings(path: String): List<String> {
+    val user = USER_DATA_DIRECTORY.find(path)
+    return when {
+        user != null -> listOf(path, "/data/data/" + path.substring(user.range.last + 1))
+        path.startsWith("/data/data/") -> listOf(path, "/data/user/0/" + path.removePrefix("/data/data/"))
+        else -> listOf(path)
+    }
+}
+
+private val USER_DATA_DIRECTORY = Regex("^/data/user/[0-9]+/")
+
+/** [sensitiveLocations] as the app names them, before a link among them is followed. */
+private fun sensitiveLocationNames(context: Context): List<String> {
+    val home = Environment.getHomeDir(context)
+    return listOf(
+        Environment.getConnectionTokenPath(context),
+        Environment.getSshDir(context),
+        // The key that opens the sealed extension secrets, and the WebView's own stores, which
+        // hold what it seals.
+        context.noBackupFilesDir.path,
+        File(context.dataDir, "app_webview_vscodroid").path,
+        File(context.dataDir, "shared_prefs").path,
+        File(context.dataDir, "databases").path,
+        File(context.cacheDir, "webview_vscodroid").path,
+    ) + CREDENTIAL_PATHS_IN_HOME.map { "$home/$it" }
+}
+
+/**
+ * Where the tools a developer signs in with keep their tokens, under the home directory: the cloud and package
+ * tools, and the AI tools this app runs or offers (Claude Code, Codex, the Antigravity engine).
+ */
 private val CREDENTIAL_PATHS_IN_HOME = listOf(
     ".aws", ".gnupg", ".config/gh", ".docker", ".kube", ".git-credentials", ".netrc", ".npmrc",
+    ".config/git", ".config/gcloud", ".azure", ".cargo", ".m2", ".gradle", ".pypirc",
+    ".claude", ".codex", ".gemini",
 )
 
 /**
@@ -261,7 +482,8 @@ private var lastRefusedWorkspace: String? = null
  * The roots in force for one request: the published set, plus the open folder
  * when it is safe to publish.
  *
- * Both entry points go through here so that the two cannot drift apart. A
+ * Both entry points reach this through [workspaceResourceRootsInForce] while the page
+ * has published no member set, so that the two cannot drift apart. A
  * rejection is reported because the failure it causes (resources missing from
  * the user's own workspace) otherwise looks like a bug rather than a refusal.
  * Nothing is logged in the ordinary case: an accepted folder and an absent one
@@ -301,13 +523,20 @@ internal fun resourceRootsInForce(
     return published + listOfNotNull(workspace)
 }
 
-/** An acknowledged member set replaces the URL fallback, including an empty window. */
+/**
+ * An acknowledged member set replaces the URL fallback and broad project/mirror roots,
+ * including an empty window, keeping only [staticPublished] plus safe active members.
+ */
 internal fun workspaceResourceRootsInForce(
-    published: List<String>, sensitive: List<String>, workspaceRoot: String?, members: List<String>?,
+    published: List<String>,
+    sensitive: List<String>,
+    workspaceRoot: String?,
+    members: List<String>?,
+    staticPublished: List<String> = published,
 ): List<String> = if (members == null) {
     resourceRootsInForce(published, sensitive, workspaceRoot)
 } else {
-    (published + members.mapNotNull { workspaceRootOrNull(it, sensitive) }).distinct()
+    (staticPublished + members.mapNotNull { workspaceRootOrNull(it, sensitive) }).distinct()
 }
 
 /**
@@ -840,9 +1069,13 @@ internal enum class SecretKeyRequest { NOT_ONE, ANSWER, REFUSE }
 
 @SuppressLint("MissingOnRenderProcessGone")
 class VSCodroidWebViewClient(
-    private val allowedPort: Int,
-    private val resourceRoots: List<String>,
-    private val sensitiveLocations: List<String>,
+    private val allowedPort: () -> Int,
+    /**
+     * What the resource arm publishes and refuses, resolved again by [onPageStarted]
+     * at every main-frame navigation. Shared with the service worker's entry point,
+     * which reads the same holder, so the two answer by one set of rules.
+     */
+    private val resourceRules: ResourceRules,
     private val openFolder: () -> String?,
     private val connectionToken: () -> String?,
     private val onCrash: () -> Unit,
@@ -936,7 +1169,7 @@ class VSCodroidWebViewClient(
      */
     private val onNavigationDeclined: () -> Unit = { },
     private val workspaceMembers: () -> List<String>? = { null },
-    private val onNavigationStarted: () -> Unit = { },
+    private val onNavigationStarted: (String?) -> Unit = { },
 ) : WebViewClient() {
     // MissingOnRenderProcessGone: overridden below, and what it does there is the
     // reason the class exists in one piece. The check misses the override on a
@@ -956,8 +1189,10 @@ class VSCodroidWebViewClient(
     }
 
     private fun trustedAuthOrigin(address: String?): String? {
-        if (!EditorGateway.instance.isBound(allowedPort)) return null
-        if (!isWorkbenchUrl(address, allowedPort)) return null
+        val port = allowedPort()
+        if (port <= 0) return null
+        if (!EditorGateway.instance.isBound(port)) return null
+        if (!isWorkbenchUrl(address, port)) return null
         val parsed = runCatching { URI(address) }.getOrNull() ?: return null
         return if (parsed.scheme == "http") "http://${parsed.host}:${parsed.port}" else null
     }
@@ -1012,6 +1247,7 @@ class VSCodroidWebViewClient(
      */
     private fun declinesLoading(view: WebView, request: WebResourceRequest): Boolean {
         val url = request.url
+        val port = allowedPort()
         // The one URL here that is a control on our own page rather than an
         // address to hand away. Both conditions are load-bearing. The main-frame
         // gate is the same one AuthTabWindow.arm already takes below, and for the
@@ -1025,7 +1261,7 @@ class VSCodroidWebViewClient(
         // could otherwise replace a healthy editor with the starting page, and nothing replaces
         // that again while the server stays up. The error pages are `about:blank`, never an
         // editor address.
-        val editorIsPage = isWorkbenchUrl(view.url, allowedPort)
+        val editorIsPage = port > 0 && isWorkbenchUrl(view.url, port)
         if (request.isForMainFrame && url.toString() == RETRY_URL) {
             if (editorIsPage) {
                 Logger.d(tag, "Ignored the retry control: the editor is the page")
@@ -1062,12 +1298,17 @@ class VSCodroidWebViewClient(
         // even though the interception serves their bytes from this server, so
         // this test never matches them. Not logged with the path, which is the
         // page's to choose.
-        if (request.isForMainFrame && isLocalhost(url) && !isWorkbenchPath(url.path)) {
+        val localhost = isLocalhost(url, port)
+        if (request.isForMainFrame && localhost && !isWorkbenchPath(url.path)) {
             Logger.d(tag, "Refused to load a server path other than the workbench as the page")
             return true
         }
-        if (isLocalhost(url) || isCdnRedirect(url)) {
+        if (localhost || (!request.isForMainFrame && isCdnRedirect(url))) {
             return false
+        }
+        if (request.isForMainFrame && isCdnRedirect(url)) {
+            Logger.d(tag, "Refused to load a webview CDN host as the main frame")
+            return true
         }
         // Everything below the main frame, and the whole of this block is about
         // what happens IF such a navigation arrives here. Whether it does is the
@@ -1173,7 +1414,13 @@ class VSCodroidWebViewClient(
                 return true
             }
         }
-        openExternal(view, target, request.isForMainFrame, request.isForMainFrame || request.hasGesture())
+        openExternal(
+            view,
+            target,
+            request.isForMainFrame,
+            request.isForMainFrame || request.hasGesture(),
+            requireIssued = request.isForMainFrame && hasAuthMetadata,
+        )
         return true
     }
 
@@ -1216,17 +1463,18 @@ class VSCodroidWebViewClient(
      * Local path format: /{quality}-{commit}/static/{path}
      */
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+        val port = allowedPort()
         // Before the CDN arm, because this one answers an address on the app's
         // own origin and that arm refuses everything which is not
         // *.vscode-cdn.net. See [nlsBundleRequested] for the shape.
-        if (isLocalhost(request.url)) {
-            if (!EditorGateway.instance.isBound(allowedPort)) {
+        if (isLocalhost(request.url, port)) {
+            if (port <= 0 || !EditorGateway.instance.isBound(port)) {
                 return emptyResponse(503, "Service Unavailable")
             }
             val headers = request.requestHeaders
             val origin = headerValue(headers, "Origin")
             val fetchSite = headerValue(headers, "Sec-Fetch-Site")
-            when (secretKeyRequest(request.url.path, request.method, origin, fetchSite, allowedPort)) {
+            when (secretKeyRequest(request.url.path, request.method, origin, fetchSite, port)) {
                 SecretKeyRequest.ANSWER -> return secretKeyResponse()
                 SecretKeyRequest.REFUSE -> {
                     // At `d`, like the resource arm's refusals: the values are
@@ -1239,9 +1487,12 @@ class VSCodroidWebViewClient(
             val requested = nlsBundleRequested(request.url) ?: return null
             return interfaceBundleResponse(requested)
         }
+        interceptCrossPortLoopback(request, port)?.let { return it }
+        val rules = resourceRules.current()
         return interceptCdnRequest(
-            request, allowedPort, connectionToken, resourceRoots, sensitiveLocations, openFolder,
-            workspaceMembers = workspaceMembers,
+            request, port, tokenWhileBound(port, connectionToken), rules.roots,
+            rules.sensitive, openFolder, workspaceMembers = workspaceMembers,
+            staticResourceRoots = rules.staticRoots,
         )
     }
 
@@ -1322,9 +1573,12 @@ class VSCodroidWebViewClient(
     }
 
     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-        onNavigationStarted()
+        // A new document, so links made or removed since the last one count from here. See [ResourceRules].
+        resourceRules.refresh()
+        onNavigationStarted(url)
         disposeAuthPage()
         AuthTabWindow.beginPage()
+        (view as? EditorWebView)?.textEditorHold?.end()
         trustedAuthOrigin(url)?.let { authPage = AuthPage(view, AuthTabWindow.pageGeneration(), it) }
         // The URL the activity navigates to carries the connection token in its
         // query, so this is one of the two callbacks handed the very string
@@ -1445,6 +1699,7 @@ class VSCodroidWebViewClient(
         if (request.isForMainFrame) {
             disposeAuthPage()
             AuthTabWindow.beginPage()
+            (view as? EditorWebView)?.textEditorHold?.end()
             Logger.e(tag, "Page load error: ${error.errorCode} - ${error.description}")
         }
     }
@@ -1503,9 +1758,10 @@ class VSCodroidWebViewClient(
         super.onUnhandledKeyEvent(view, event)
     }
 
-    private fun isLocalhost(uri: Uri): Boolean {
+    private fun isLocalhost(uri: Uri, port: Int): Boolean {
+        if (port <= 0) return false
         val host = uri.host ?: return false
-        return host == "127.0.0.1" && uri.port == allowedPort
+        return host == "127.0.0.1" && uri.port == port
     }
 
     private fun isCdnRedirect(uri: Uri): Boolean {
@@ -1625,39 +1881,345 @@ class VSCodroidWebViewClient(
          * Must be called before the WebView loads any page, since a registration
          * that has already happened is not intercepted retroactively.
          *
-         * Takes the same roots and the same open-folder supplier as the client
-         * constructor, and for the same reason: this is the second way a
-         * resource request reaches [interceptCdnRequest], so anything applied to
-         * only one of them leaves the other answering from the old rules. Both
-         * compose them through [resourceRootsInForce] rather than each doing it,
-         * so there is one rule and not two copies of one.
+         * Reads the same rules and the same open-folder supplier as the client,
+         * and for the same reason: this is the second way a resource request
+         * reaches [interceptCdnRequest], so anything applied to only one of them
+         * leaves the other answering from the old rules. The rules are asked per
+         * request, because the client resolves them again at every main-frame
+         * navigation ([ResourceRules]). Both compose them through
+         * [workspaceResourceRootsInForce] rather than each doing it, so there is one
+         * rule and not two copies of one.
          */
         fun setupServiceWorkerInterception(
-            port: Int, resourceRoots: List<String>, sensitiveLocations: List<String>,
-            openFolder: () -> String?, connectionToken: () -> String?
-        ) = setupServiceWorkerInterception(port, resourceRoots, sensitiveLocations, openFolder, { null }, connectionToken)
+            allowedPort: () -> Int?,
+            resourceRoots: () -> List<String>?,
+            sensitiveLocations: () -> List<String>?,
+            openFolder: () -> String?,
+            connectionToken: () -> String?,
+        ) = setupServiceWorkerInterception(
+            allowedPort,
+            resourceRoots,
+            sensitiveLocations,
+            openFolder,
+            { null },
+            resourceRoots,
+            connectionToken,
+        )
 
         fun setupServiceWorkerInterception(
-            port: Int,
-            resourceRoots: List<String>,
-            sensitiveLocations: List<String>,
+            allowedPort: () -> Int?,
+            resourceRoots: () -> List<String>?,
+            sensitiveLocations: () -> List<String>?,
             openFolder: () -> String?,
             workspaceMembers: () -> List<String>?,
-            connectionToken: () -> String?
+            staticResourceRoots: () -> List<String>? = resourceRoots,
+            connectionToken: () -> String?,
         ) {
             try {
                 val swController = ServiceWorkerController.getInstance()
                 swController.setServiceWorkerClient(object : ServiceWorkerClient() {
                     override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                        val port = allowedPort() ?: 0
+                        interceptCrossPortLoopback(request, port, allowDocumentRedirect = false)?.let { return it }
+                        // Null once the screen these are read through is gone. No set to judge a folder
+                        // by publishes no folder, rather than every folder.
+                        val sensitive = sensitiveLocations()
+                        val published = resourceRoots().orEmpty()
+                        val staticRoots = staticResourceRoots() ?: published
                         return interceptCdnRequest(
-                            request, port, connectionToken,
-                            resourceRoots, sensitiveLocations, openFolder, workspaceMembers = workspaceMembers,
+                            request, port, tokenWhileBound(port, connectionToken),
+                            published, sensitive.orEmpty(),
+                            { if (sensitive == null) null else openFolder() },
+                            workspaceMembers = { if (sensitive == null) null else workspaceMembers() },
+                            staticResourceRoots = staticRoots,
                         )
                     }
                 })
-                Logger.i(TAG, "ServiceWorkerClient registered for CDN interception on port $port")
+                Logger.i(TAG, "ServiceWorkerClient registered for CDN interception")
             } catch (e: Exception) {
                 Logger.w(TAG, "Failed to set up ServiceWorkerClient: ${e.message}")
+            }
+        }
+
+        /**
+         * Isolates requests targeting `127.0.0.1` on another port, as well as
+         * non-canonical IPv4 and IPv6-mapped or IPv6-translated `127.0.0.1`
+         * host aliases on any port, from the editor's `127.0.0.1` cookie jar.
+         *
+         * RFC 6265 cookies are port-agnostic per host, so cookies scoped to
+         * `127.0.0.1` (including `vscode-tkn`, which workbench script reads via
+         * `document.cookie` and therefore cannot be `HttpOnly`) would otherwise
+         * accompany requests to other local ports and become readable from
+         * `allow-same-origin` iframes such as Simple Browser.
+         *
+         * Only canonical `"127.0.0.1"` is eligible for active `editorPort`
+         * pass-through and for safe subframe redirect to `http://localhost:<port>`.
+         * Because Android's `WebResourceResponse` throws `IllegalArgumentException`
+         * for any status code in `[300, 399]`, safe subframe `http` `GET` document
+         * navigations receive a static `200 OK` meta-refresh document
+         * (`Content-Security-Policy: default-src 'none'`) that moves the frame
+         * onto `http://localhost:<port>` without contacting `127.0.0.1:<port>`.
+         * Every other cross-port `127.0.0.1` request, every non-canonical IPv4
+         * or IPv6 `127.0.0.1` alias (even on `editorPort`), inactive editor
+         * ports, and all service worker fetches fail closed with `403 Forbidden`.
+         */
+        internal fun interceptCrossPortLoopback(
+            request: WebResourceRequest,
+            editorPort: Int,
+            allowDocumentRedirect: Boolean = true,
+        ): WebResourceResponse? {
+            val uri = request.url ?: return null
+            val rawHost = uri.host ?: return null
+            val isCanonicalIpv4Loopback = rawHost == "127.0.0.1"
+            val isAlias = !isCanonicalIpv4Loopback && isLoopback127Alias(rawHost)
+            if (!isCanonicalIpv4Loopback && !isAlias) return null
+
+            if (isCanonicalIpv4Loopback && editorPort > 0 && uri.port == editorPort) return null
+
+            if (isCanonicalIpv4Loopback && editorPort > 0 && allowDocumentRedirect) {
+                val targetUrl = safeLocalhostRedirectTarget(request, uri)
+                if (targetUrl != null) {
+                    val body = "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=${escapeHtmlAttribute(targetUrl)}\">"
+                    return WebResourceResponse(
+                        "text/html",
+                        "utf-8",
+                        200,
+                        "OK",
+                        mapOf(
+                            "Cache-Control" to "no-store",
+                            "Content-Security-Policy" to "default-src 'none'",
+                            "Referrer-Policy" to "no-referrer",
+                            "X-Content-Type-Options" to "nosniff",
+                        ),
+                        ByteArrayInputStream(body.toByteArray(Charsets.UTF_8)),
+                    )
+                }
+            }
+
+            Logger.d(TAG, "Refused cross-port loopback request: ${request.method} ${urlLogLabel(uri.toString())}")
+            return WebResourceResponse(
+                "text/plain",
+                "utf-8",
+                403,
+                "Forbidden",
+                mapOf("Cache-Control" to "no-store"),
+                ByteArrayInputStream(ByteArray(0)),
+            )
+        }
+
+        private val IPV6_MAPPED_127_0_0_1 = byteArrayOf(
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff.toByte(), 0xff.toByte(), 0x7f, 0, 0, 1,
+        )
+        private val IPV6_TRANSLATED_127_0_0_1 = byteArrayOf(
+            0, 0, 0, 0, 0, 0, 0, 0, 0xff.toByte(), 0xff.toByte(), 0, 0, 0x7f, 0, 0, 1,
+        )
+
+        private fun isLoopback127Alias(rawHost: String): Boolean {
+            val normalized = rawHost.trim().lowercase()
+            if (normalized.isEmpty()) return false
+            if (parseWhatwgIpv4(normalized) == 0x7F00_0001u) return true
+            val ipv6 = parseIpv6Bytes(normalized) ?: return false
+            return ipv6.contentEquals(IPV6_MAPPED_127_0_0_1) ||
+                ipv6.contentEquals(IPV6_TRANSLATED_127_0_0_1)
+        }
+
+        /**
+         * Pure-Kotlin WHATWG IPv4 numeric host parser (no DNS). Strips at most
+         * one trailing dot and parses 1 to 4 decimal, octal, or hexadecimal
+         * components with strict overflow and digit validation.
+         */
+        private fun parseWhatwgIpv4(host: String): UInt? {
+            val stripped = if (host.endsWith('.')) host.dropLast(1) else host
+            if (stripped.isEmpty()) return null
+            val parts = stripped.split('.')
+            if (parts.isEmpty() || parts.size > 4) return null
+            val numbers = ArrayList<ULong>(parts.size)
+            for (part in parts) {
+                if (part.isEmpty()) return null
+                val parsed = parseWhatwgIpv4Number(part) ?: return null
+                numbers.add(parsed)
+            }
+            for (i in 0 until numbers.size - 1) {
+                if (numbers[i] > 255uL) return null
+            }
+            val remainingBytes = 5 - numbers.size
+            val maxLast = 1uL shl (8 * remainingBytes)
+            val last = numbers.last()
+            if (last >= maxLast) return null
+            var ipv4 = last
+            for (i in 0 until numbers.size - 1) {
+                ipv4 += numbers[i] shl (8 * (3 - i))
+            }
+            return ipv4.toUInt()
+        }
+
+        private fun parseWhatwgIpv4Number(part: String): ULong? {
+            val radix: ULong
+            val digits: String
+            when {
+                part.startsWith("0x") -> {
+                    radix = 16uL
+                    digits = part.substring(2)
+                    if (digits.isEmpty()) return 0uL
+                }
+                part.length >= 2 && part[0] == '0' -> {
+                    radix = 8uL
+                    digits = part.substring(1)
+                }
+                else -> {
+                    radix = 10uL
+                    digits = part
+                }
+            }
+            var value = 0uL
+            for (c in digits) {
+                val digit = when (c) {
+                    in '0'..'9' -> (c - '0').toULong()
+                    in 'a'..'f' -> (10 + (c - 'a')).toULong()
+                    else -> return null
+                }
+                if (digit >= radix) return null
+                value = value * radix + digit
+                if (value > 0xFFFF_FFFFuL) return null
+            }
+            return value
+        }
+
+        /**
+         * Pure-Kotlin RFC 4291 16-byte IPv6 literal parser (no DNS). Supports
+         * optional matching brackets, `::` compression, leading-zero padding,
+         * mixed case, and trailing dotted-quad IPv4 suffix.
+         */
+        private fun parseIpv6Bytes(host: String): ByteArray? {
+            val literal = when {
+                host.startsWith('[') && host.endsWith(']') -> host.substring(1, host.length - 1)
+                host.startsWith('[') || host.endsWith(']') -> return null
+                else -> host
+            }
+            if (literal.isEmpty() || ':' !in literal || ":::" in literal) return null
+            val halves = literal.split("::")
+            if (halves.size > 2) return null
+
+            val hextets: List<Int> = if (halves.size == 1) {
+                val all = parseIpv6SegmentList(halves[0], allowTrailingIpv4 = true) ?: return null
+                if (all.size != 8) return null
+                all
+            } else {
+                val left = parseIpv6SegmentList(halves[0], allowTrailingIpv4 = false) ?: return null
+                val right = parseIpv6SegmentList(halves[1], allowTrailingIpv4 = true) ?: return null
+                val missing = 8 - (left.size + right.size)
+                if (missing < 1) return null
+                ArrayList<Int>(8).apply {
+                    addAll(left)
+                    repeat(missing) { add(0) }
+                    addAll(right)
+                }
+            }
+
+            val bytes = ByteArray(16)
+            for (i in 0 until 8) {
+                val h = hextets[i]
+                bytes[2 * i] = (h ushr 8).toByte()
+                bytes[2 * i + 1] = (h and 0xFF).toByte()
+            }
+            return bytes
+        }
+
+        private fun parseIpv6SegmentList(side: String, allowTrailingIpv4: Boolean): List<Int>? {
+            if (side.isEmpty()) return emptyList()
+            if (side.startsWith(':') || side.endsWith(':')) return null
+            val tokens = side.split(':')
+            val out = ArrayList<Int>(tokens.size + 1)
+            for (idx in tokens.indices) {
+                val token = tokens[idx]
+                if (token.isEmpty()) return null
+                if ('.' in token) {
+                    if (!allowTrailingIpv4 || idx != tokens.lastIndex) return null
+                    val ipv4 = parseStrictDottedQuadIpv4(token) ?: return null
+                    out.add(((ipv4 shr 16) and 0xFFFFu).toInt())
+                    out.add((ipv4 and 0xFFFFu).toInt())
+                } else {
+                    if (token.length > 4) return null
+                    var value = 0
+                    for (c in token) {
+                        val nibble = when (c) {
+                            in '0'..'9' -> c - '0'
+                            in 'a'..'f' -> 10 + (c - 'a')
+                            else -> return null
+                        }
+                        value = (value shl 4) or nibble
+                    }
+                    out.add(value)
+                }
+            }
+            return out
+        }
+
+        private fun parseStrictDottedQuadIpv4(token: String): UInt? {
+            val parts = token.split('.')
+            if (parts.size != 4) return null
+            var result = 0u
+            for (part in parts) {
+                if (part.isEmpty() || part.length > 3) return null
+                if (part.length > 1 && part[0] == '0') return null
+                var octet = 0
+                for (c in part) {
+                    if (c !in '0'..'9') return null
+                    octet = octet * 10 + (c - '0')
+                }
+                if (octet > 255) return null
+                result = (result shl 8) or octet.toUInt()
+            }
+            return result
+        }
+
+        private fun safeLocalhostRedirectTarget(request: WebResourceRequest, uri: Uri): String? {
+            if (request.isForMainFrame) return null
+            if (!uri.scheme.equals("http", ignoreCase = true)) return null
+            val method: String? = request.method
+            if (!method.equals("GET", ignoreCase = true)) return null
+            if (!uri.encodedUserInfo.isNullOrEmpty() || !uri.userInfo.isNullOrEmpty()) return null
+            if (uri.encodedAuthority?.contains('@') == true) return null
+
+            val headers: Map<String, String>? = request.requestHeaders
+            val secFetchMode = headerValue(headers, "Sec-Fetch-Mode")?.trim()
+            val isDocumentNavigation = if (secFetchMode != null) {
+                secFetchMode.equals("navigate", ignoreCase = true)
+            } else {
+                headerValue(headers, "Accept")?.contains("text/html", ignoreCase = true) == true
+            }
+            if (!isDocumentNavigation) return null
+
+            val port = uri.port
+            if (port != -1 && port !in 1..65535) return null
+            val portPart = if (port > 0) ":$port" else ""
+
+            val rawPath = uri.encodedPath ?: ""
+            if (rawPath.isNotEmpty() && !rawPath.startsWith("/")) return null
+            val rawQuery = uri.encodedQuery
+            val queryPart = if (rawQuery != null) "?$rawQuery" else ""
+
+            val target = "http://localhost$portPart$rawPath$queryPart"
+            if (!isSafeMetaRefreshUrl(target)) return null
+            return target
+        }
+
+        private fun isSafeMetaRefreshUrl(url: String): Boolean =
+            url.all { c ->
+                c.code in 0x21..0x7E &&
+                    c != '"' && c != '\'' && c != '<' && c != '>' && c != ';' && c != '\\'
+            }
+
+        private fun escapeHtmlAttribute(value: String): String = buildString(value.length) {
+            for (c in value) {
+                when (c) {
+                    '&' -> append("&amp;")
+                    '"' -> append("&quot;")
+                    '\'' -> append("&#39;")
+                    '<' -> append("&lt;")
+                    '>' -> append("&gt;")
+                    else -> append(c)
+                }
             }
         }
 
@@ -1682,11 +2244,20 @@ class VSCodroidWebViewClient(
             openFolder: () -> String?,
             tokenWaitMs: Long = TOKEN_WAIT_MS,
             workspaceMembers: () -> List<String>? = { null },
+            staticResourceRoots: List<String> = resourceRoots,
         ): WebResourceResponse? {
             val uri = request.url
             val host = uri.host ?: return null
 
             if (!host.endsWith(".vscode-cdn.net")) return null
+
+            if (port <= 0) {
+                Logger.d(TAG, "CDN request refused, no active server port: $host${uri.path}")
+                return WebResourceResponse(
+                    "text/plain", "utf-8", 503, "Service Unavailable",
+                    mapOf("Access-Control-Allow-Origin" to "*"), ByteArrayInputStream(ByteArray(0))
+                )
+            }
 
             // The one query parameter this app has to read before it proxies
             // anything, and it is what stops a rendered page from minting an
@@ -1753,7 +2324,13 @@ class VSCodroidWebViewClient(
                 val headers = request.requestHeaders
                 return interceptResourceRequest(
                     uri, host, port,
-                    workspaceResourceRootsInForce(resourceRoots, sensitiveLocations, openFolder(), workspaceMembers()),
+                    workspaceResourceRootsInForce(
+                        resourceRoots,
+                        sensitiveLocations,
+                        openFolder(),
+                        workspaceMembers(),
+                        staticPublished = staticResourceRoots,
+                    ),
                     headerValue(headers, "Origin"),
                     headerValue(headers, "Range"),
                     headerValue(headers, "Referer"),
@@ -1791,6 +2368,8 @@ class VSCodroidWebViewClient(
             // permission. Forwarding anyway let whatever held it serve bytes into
             // the webview frames [isOurOrigin] trusts, `pre/index.html` among them,
             // so nothing goes to the port until there is a token to send with it.
+            // The callers hand the token over through [tokenWhileBound], which is
+            // also none while the gateway does not hold the port.
             //
             // Waited for rather than refused at once, because readiness is also
             // withdrawn for the seconds it takes to adopt back a server that
@@ -1806,6 +2385,12 @@ class VSCodroidWebViewClient(
             // [awaitConnectionToken], is still refused, and its webview stays
             // blank until it is shown again or, if it keeps its content while
             // hidden, closed and reopened.
+            val method = request.method?.uppercase()
+            if (method != "GET" && method != "HEAD") {
+                Logger.d(TAG, "CDN request refused, unsupported method: $method ($host${uri.path})")
+                return methodNotAllowed()
+            }
+
             val token = awaitConnectionToken(connectionToken, tokenWaitMs)
             if (token == null) {
                 Logger.d(TAG, "CDN request not forwarded, the local server is not ready: $host${uri.path}")
@@ -1820,7 +2405,7 @@ class VSCodroidWebViewClient(
             // readiness: the connection is refused. The asset is lost
             // either way, so 404 costs nothing that null did not, and null would
             // send the page out to the real CDN for it.
-            return proxyToLocalhost(withToken(localUrl, token), request.method, "$host${uri.path}")
+            return proxyToLocalhost(withToken(localUrl, token), method, "$host${uri.path}")
                 ?: notFound("the local server did not answer")
         }
 
@@ -1861,6 +2446,19 @@ class VSCodroidWebViewClient(
         private const val TOKEN_POLL_MS = 100L
 
         private val tokenWaiters = Semaphore(TOKEN_WAITERS)
+
+        /**
+         * [token], and none while the app's own listener does not hold [port].
+         *
+         * The CDN arm sends the token to `127.0.0.1:<port>`, and that is the app's server only while
+         * [EditorGateway] holds the port. A Stop Server gives a temporary port back; a start after it
+         * makes a new token, and a page of the earlier origin that is still asking for resources would
+         * be handed it, at a port any other app may have bound meanwhile. The other places that carry
+         * a credential to the page's origin ask the gateway the same way ([trustedAuthOrigin], the
+         * secret key route).
+         */
+        internal fun tokenWhileBound(port: Int, token: () -> String?): () -> String? =
+            { if (port > 0 && EditorGateway.instance.isBound(port)) token() else null }
 
         /**
          * The connection token, waited for while there is none: null when none
@@ -2233,14 +2831,30 @@ class VSCodroidWebViewClient(
             return notFound("Unknown scheme: $scheme")
         }
 
+        private fun methodNotAllowed(): WebResourceResponse = WebResourceResponse(
+            "text/plain", "utf-8", 405, "Method Not Allowed",
+            mapOf("Allow" to "GET, HEAD", "Access-Control-Allow-Origin" to "*"),
+            ByteArrayInputStream(ByteArray(0)),
+        )
+
         private fun proxyToLocalhost(url: String, method: String, logTag: String): WebResourceResponse? {
+            val normalizedMethod = method.uppercase()
+            if (normalizedMethod != "GET" && normalizedMethod != "HEAD") {
+                Logger.d(TAG, "Proxy refused unsupported method $normalizedMethod for $logTag")
+                return methodNotAllowed()
+            }
             var connection: HttpURLConnection? = null
             return try {
-                val conn = URL(url).openConnection() as HttpURLConnection
+                // No proxy: this address is the app's own server on the phone's loopback, which a proxy cannot
+                // reach, and the URL carries the connection token. A manual or global HTTP proxy with an empty
+                // bypass list would otherwise be asked for it, since the platform then empties the JVM's own
+                // bypass of loopback.
+                val conn = URL(url).openConnection(Proxy.NO_PROXY) as HttpURLConnection
                 connection = conn
+                conn.instanceFollowRedirects = false
                 conn.connectTimeout = 5000
                 conn.readTimeout = 10000
-                conn.requestMethod = method
+                conn.requestMethod = normalizedMethod
 
                 val responseCode = conn.responseCode
                 val contentType = conn.contentType ?: guessMimeType(url)
@@ -2296,14 +2910,12 @@ class VSCodroidWebViewClient(
                 //
                 // A blank reason phrase and a 3xx are both refused by the
                 // `WebResourceResponse` constructor with IllegalArgumentException,
-                // which the catch below would report as `Proxy failed` -- the same
-                // line a connection failure produces, so an unusual status was
-                // indistinguishable from the server not being there. The phrase is
-                // defaulted, and a redirect is answered on its own terms: the
-                // client already follows the ones it can, so what reaches here is
-                // one it would not, and the caller turns null into a 404.
+                // which the catch below would report as `Proxy failed`. Redirects are
+                // disabled explicitly above (`instanceFollowRedirects = false`), so
+                // any 3xx from localhost lands here without following a Location
+                // header, and the caller turns null into a 404.
                 if (responseCode in 300..399) {
-                    Logger.d(TAG, "Proxy will not follow a redirect for $logTag ($responseCode)")
+                    Logger.d(TAG, "Proxy refused redirect for $logTag ($responseCode)")
                     wrappedStream.close()
                     return null
                 }
@@ -2317,9 +2929,9 @@ class VSCodroidWebViewClient(
                 )
             } catch (e: Exception) {
                 connection?.disconnect()
-                // `logTag` never carries the token: all three callers build it
-                // from a host or authority and a path, and none of them includes
-                // a query string, which is the only place the token ever sits.
+                // `logTag` never carries the token: its one caller, the CDN rewrite,
+                // builds it from a host and a path, with no query string, which is
+                // the only place the token ever sits.
                 // `e.message` is the reason this is
                 // redacted anyway: a connection failure names the socket and not
                 // the URL, which is measured rather than assumed, but
@@ -2333,14 +2945,15 @@ class VSCodroidWebViewClient(
         /**
          * Whether [origin] is the page this app serves, and nothing else.
          *
-         * The workbench is the only document loaded from our own server, so the
-         * two loopback spellings are the whole of it. Kept apart from
+         * The workbench is the only document loaded from our own server, and only
+         * at `http://127.0.0.1:<port>`: `localhost` is not its origin, because it may
+         * resolve to IPv6, whose listener the app does not reserve. Kept apart from
          * [isOurOrigin], which also has to accept a webview document: this is the
          * test for a claim that must not be satisfiable by anything the workbench
          * merely renders.
          */
         internal fun isWorkbenchOrigin(origin: String, port: Int): Boolean =
-            origin == "http://127.0.0.1:$port"
+            port > 0 && origin == "http://127.0.0.1:$port"
 
         /**
          * Whether [origin] is the workbench itself or one of its webview documents.

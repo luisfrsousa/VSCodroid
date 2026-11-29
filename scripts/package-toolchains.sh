@@ -23,7 +23,7 @@ set -euo pipefail
 #   toolchain-zips/toolchain_ruby.zip  (~11 MB)
 #   toolchain-zips/toolchain_java.zip  (~69 MB)
 #   toolchain-zips/toolchain_cpp.zip   (~79 MB)
-#   toolchain-zips/toolchain_codex.zip (~134 MB)
+#   toolchain-zips/toolchain_codex.zip (~146 MB)
 #
 # The ZIPs are intended to be attached to GitHub Releases so that sideloaded
 # APK users (not from Play Store) can download toolchains manually. The app's
@@ -67,6 +67,33 @@ get_assets_dir() {
     echo "$ROOT_DIR/android/toolchain_$1/src/main/assets"
 }
 
+# A figure ToolchainRegistry.kt records for a pack, digits only, or nothing when the
+# pack's own entry records none as a plain number. Both size gates below read the
+# registry through this, so they cannot come to read it differently.
+#
+# Each entry is read on its own, from its packName up to the next one, with comments
+# taken out. A search across the whole file carries on into the next pack's entry when
+# this one lacks the field, or names it as a constant or an expression, and then
+# answers with that pack's figure: measured with a Ruby entry whose downloadSize was a
+# constant, it answered with Java's. And a figure quoted in a comment is not the figure.
+recorded_figure() {
+    python3 -c "
+import re, sys
+src = open(sys.argv[1]).read()
+src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+src = re.sub(r'//[^\n]*', '', src)
+start = re.search(r'packName\s*=\s*\"toolchain_%s\"' % re.escape(sys.argv[2]), src)
+if not start:
+    print('')
+    sys.exit(0)
+rest = src[start.end():]
+following = re.search(r'packName\s*=', rest)
+entry = rest[:following.start()] if following else rest
+m = re.search(r'\b%s\s*=\s*([0-9][0-9_]*)L?\s*[,)]' % re.escape(sys.argv[3]), entry)
+print(m.group(1).replace('_', '') if m else '')
+" "$REGISTRY" "$2" "$1"
+}
+
 # --- Parse arguments ---
 REQUESTED=()
 if [ $# -gt 0 ]; then
@@ -95,22 +122,22 @@ echo ""
 mkdir -p "$OUTPUT_DIR"
 
 # A full run owns the names it no longer knows. The loop below removes only the
-# ZIP it is about to rebuild, which leaves behind the ZIP of a toolchain this
-# build no longer has: measured in a working tree, a 53 MB toolchain_go.zip from
-# February sitting beside ruby and java, months after Go was withdrawn.
+# ZIPs of the toolchains it is asked for, which leaves behind the ZIP of a
+# toolchain this build no longer has: measured in a working tree, a 53 MB
+# toolchain_go.zip from February sitting beside ruby and java, months after Go
+# was withdrawn.
 # release.yml globs toolchain-zips/*.zip into the digest manifest and into what
 # it attaches to the release, so a leftover is published and vouched for as part
 # of it. Nothing in CI has shipped one only because the directory is gitignored
 # and runners check out clean, which is the runner's property rather than this
 # script's.
 #
-# Withdrawn names only. Removing every ZIP up front also took the one belonging
-# to a toolchain the same run then SKIPped for a missing asset tree, and said so
-# with an exit status of 0: measured with ruby's tree present and java's absent,
-# a 55 MB toolchain_java.zip was deleted under "Packaged: 1, Skipped: 1". That is
-# the one artifact such a run cannot rebuild, because the tree it would be built
-# from is exactly what is missing. A known toolchain's ZIP is removed by the loop
-# below, one line before it is written again.
+# Withdrawn names only. A known toolchain's ZIP is the loop's business, and the
+# loop removes it as its first step for that toolchain, before any gate: a run
+# that SKIPs the toolchain for a missing asset tree, or refuses its tree or its
+# ZIP, leaves no ZIP for it, and the summary says so. A ZIP from an earlier run
+# was held to no figure this run read, so attaching it by hand would publish
+# what no gate saw; the tree is rebuilt by its download script.
 #
 # Only on a full run: `package-toolchains.sh ruby` is a maintainer rebuilding one
 # pack, and taking the other one's ZIP away would be a surprise.
@@ -143,6 +170,10 @@ for tc in "${REQUESTED[@]}"; do
     zip_file="$OUTPUT_DIR/toolchain_$tc.zip"
 
     echo "--- $tc ---"
+
+    # A ZIP from an earlier run goes first, so that a refusal below, whichever gate it comes
+    # from, leaves no ZIP behind for anyone to attach to a release by hand.
+    rm -f "$zip_file"
 
     # Verify the asset pack has been populated by the download script
     if [ ! -f "$manifest" ]; then
@@ -184,9 +215,8 @@ for tc in "${REQUESTED[@]}"; do
     # a tree of 154.8 MB.
     #
     # ToolchainRegistryTest asks the same question and cannot answer it where it
-    # matters: the pack trees are gitignored, so its measurement finds nothing and
-    # the case is skipped on every automated run. The tree is on disk by
-    # definition here, one step before it becomes a release asset.
+    # matters when pack trees are absent: it skips each unavailable tree. The
+    # tree is on disk here, one step before it becomes a release asset.
     #
     # Each file is rounded up to a 4 KiB block, which is what makes the figure
     # comparable with the constant. The KDoc on estimatedSize says to measure with
@@ -203,13 +233,7 @@ root = sys.argv[1]
 print(sum(-(-os.path.getsize(os.path.join(d, f)) // 4096) * 4096
           for d, _, fs in os.walk(root) for f in fs))
 " "$usr_dir")
-        recorded=$(python3 -c "
-import re, sys
-src = open(sys.argv[1]).read()
-m = re.search(r'packName\s*=\s*\"toolchain_%s\".*?estimatedSize\s*=\s*([0-9_]+)' % sys.argv[2],
-              src, re.S)
-print(m.group(1).replace('_', '') if m else '')
-" "$REGISTRY" "$tc")
+        recorded=$(recorded_figure estimatedSize "$tc")
         if [ -z "$recorded" ]; then
             echo "  ERROR: ToolchainRegistry.kt records no estimatedSize for toolchain_$tc" >&2
             exit 1
@@ -226,9 +250,6 @@ print(m.group(1).replace('_', '') if m else '')
         echo "  WARNING: python3 not found, so estimatedSize was NOT checked against the tree"
     fi
 
-    # Remove stale ZIP
-    rm -f "$zip_file"
-
     # Create ZIP from the assets directory contents.
     # cd into the assets dir so paths inside the ZIP are relative
     # (e.g., toolchain_ruby.json, usr/lib/ruby).
@@ -242,6 +263,32 @@ print(m.group(1).replace('_', '') if m else '')
     PACKAGED=$((PACKAGED + 1))
 
     echo "  Output: toolchain_$tc.zip (${zip_mb} MB)"
+
+    # The recorded download size is the other figure the card quotes, to a person
+    # deciding whether to fetch this over mobile data, so the same direction costs
+    # them: a figure below the ZIP says it is smaller than it is. Nothing compared it
+    # with the ZIP, and Codex's said 134 MB for a ZIP of 145.5 MB when 1.10.0 shipped.
+    # Decimal bytes, which is what the card formats. A ZIP this refuses is removed, so
+    # it cannot be attached to a release by hand.
+    if command -v python3 > /dev/null 2>&1; then
+        recorded_download=$(recorded_figure downloadSize "$tc")
+        if [ -z "$recorded_download" ]; then
+            echo "  ERROR: ToolchainRegistry.kt records no downloadSize for toolchain_$tc" >&2
+            rm -f "$zip_file"
+            exit 1
+        fi
+        echo "  Download: $zip_bytes bytes (recorded $recorded_download)"
+        if [ "$zip_bytes" -gt "$recorded_download" ]; then
+            echo "  ERROR: the ZIP is larger than the downloadSize ToolchainRegistry.kt" >&2
+            echo "         records for it. The card quotes that figure to a person deciding" >&2
+            echo "         whether to download it over mobile data, so it must not be below" >&2
+            echo "         what ships. Raise it to at least $zip_bytes." >&2
+            rm -f "$zip_file"
+            exit 1
+        fi
+    else
+        echo "  WARNING: python3 not found, so downloadSize was NOT checked against the ZIP"
+    fi
     echo ""
 done
 
@@ -259,8 +306,8 @@ fi
 if [ "$FAILED" -gt 0 ]; then
     echo ""
     echo "  Skipped: $FAILED toolchain(s) (missing assets, run download scripts)"
-    echo "  A ZIP already in toolchain-zips/ for a skipped toolchain is left as it was,"
-    echo "  so check its date before attaching it to a release."
+    echo "  A skipped toolchain has no ZIP in toolchain-zips/: any from an earlier run"
+    echo "  is removed, because nothing in this run checked it."
 fi
 
 if [ "$PACKAGED" -eq 0 ]; then

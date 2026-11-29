@@ -64,8 +64,10 @@ permissions:
 # install resolves its toolchain ZIPs. So it stays open deliberately: it needs a
 # tag to move, while the pointer is read on every sideloaded install. What
 # reaches it is narrower than it was: the version gate below refuses a tag
-# re-aimed at a different commit, so a second run is one re-pushed at the same
-# commit, which rebuilds the same tree.
+# force-pushed to another commit, so a second run is either a re-run of the
+# first from the Actions page, which replays its event and rebuilds the same
+# commit, or a tag deleted and pushed again, which the gate lets through on
+# purpose.
 # `draft: true` is no shortcut to it either, because `finalizeRelease` returns
 # early when that input is set and the release would never be published at all.
 #
@@ -157,15 +159,18 @@ jobs:
           # rebuilds, re-signs and replaces the assets of a release that is
           # already public, with a tree of everything merged since, still
           # labelled the same versionName and versionCode.
-          # FirstRunSetup.setupIsStale compares
-          # exactly those two fields, so every device already on that version
-          # installs the new tree and skips extraction and migrations entirely.
+          # FirstRunSetup.setupIsStale also compares the package update time,
+          # but migrations are version-based and release identity is ambiguous.
           #
-          # Forty zeros means the tag is new. TAG_WAS equal to TAG_NOW means it
-          # was re-pushed at the same commit, which rebuilds the same tree and is
-          # how a run cancelled or killed midway is retried. A push event
-          # carrying no `before` at all is allowed through rather than blocking a
-          # release on the shape of a payload.
+          # Forty zeros means the tag is new. A run cancelled or killed midway is
+          # retried with Re-run, which replays this same event, zeros included.
+          # TAG_WAS equal to TAG_NOW would be a push that moved nothing, which git
+          # does not send and GitHub therefore never delivers; the arm only keeps
+          # such a payload from being refused. A push event carrying no `before`
+          # at all is allowed through rather than blocking a release on the shape
+          # of a payload. For an annotated tag both values name tag objects, not
+          # commits, so one re-created at the same commit and force-pushed is
+          # refused like a re-aimed one: delete it and push it again instead.
           #
           # This is a guardrail and not a wall, deliberately: deleting the tag and
           # pushing it again presents as a new tag and is allowed, which is the
@@ -177,8 +182,8 @@ jobs:
             *) echo "::error::Tag $TAG pointed at $TAG_WAS and now points at $TAG_NOW." \
                     "Re-aiming a tag republishes the assets of a release users already" \
                     "have, under a versionName and versionCode that did not change, so" \
-                    "their next install skips setup. Cut a new version; if nothing was" \
-                    "published, delete the tag and push it again."
+                    "they are not offered it and two builds carry one version. Cut a new" \
+                    "version; if nothing was published, delete the tag and push it again."
                exit 1 ;;
           esac
 
@@ -233,8 +238,7 @@ jobs:
 
           if [ "$tag_version" != "$version_name" ]; then
             echo "::error::Tag $TAG does not match versionName $version_name in $gradle_file." \
-                 "Existing installs gate first-run setup on versionName, so releasing this" \
-                 "would skip extraction and migrations for every upgrading user."
+                 "The tag must identify the versionName in the package and release notes."
             exit 1
           fi
 
@@ -318,7 +322,7 @@ jobs:
         run: python3 scripts/check-server-published.py
 
       - name: Set up JDK 17
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: "17"
           distribution: "temurin"
@@ -428,9 +432,15 @@ jobs:
       - name: Check no document offers a withdrawn toolchain
         run: python3 scripts/check-toolchain-claims.py
 
+      - name: Check the documents quote the sizes the registry records
+        run: python3 scripts/check-size-claims.py
+
+      - name: Check the documents state the app's current version
+        run: python3 scripts/check-version-copies.py
+
       # Also in lint.yml, and here for the reason the block's header gives: a tag
       # may name a commit that reached neither pull_request nor push to main, and
-      # this was the one committed-source check such a tree could skip. The set
+      # this was a committed-source check such a tree could skip. The set
       # build.yml runs is held to a subset of this block by check-build-steps.py;
       # lint.yml's set is not, so the omission was silent rather than caught.
       - name: Check the tree writes plain punctuation
@@ -445,6 +455,14 @@ jobs:
       # is being acted on.
       - name: Check the instrumented suite matches what documents it
         run: python3 scripts/check-instrumented-inventory.py
+
+      # Also in lint.yml, and here for the reason the block's header gives. The
+      # self-test hands it the broken shapes, so a refusal that stopped firing
+      # cannot pass the tree.
+      - name: Check every Markdown table is drawn as written
+        run: |
+          python3 scripts/check-markdown-tables.py --self-test
+          python3 scripts/check-markdown-tables.py
 
       # This job runs Gradle four times, so it is a place the wrapper actually
       # downloads a distribution. Presence only: a sum that is present and wrong
@@ -500,8 +518,13 @@ jobs:
           node scripts/test-download-capture.js
           node scripts/test-arrow-edge-guard.js
           node scripts/test-modifier-release.js
+          node scripts/test-chord-focus.js
+          node scripts/test-key-row-clipboard.js
           node scripts/test-composing-enter.js
+          node scripts/test-terminal-typed-characters.js
+          node scripts/test-chord-blur-terminal.js
           node scripts/test-leave-curtain.js
+          node scripts/test-full-screen.js
           node scripts/test-status-bar-scroll.js
           node scripts/test-keyboard-guard.js
           node scripts/test-caret-drag.js
@@ -514,6 +537,7 @@ jobs:
           node scripts/test-xdg-open.js
           node scripts/test-page-scripts.js
           node scripts/test-server-serve-file.js
+          node scripts/test-worker-thread-patches.js
 
       # What lint.yml runs beyond the block above, for the reason its header gives: a tag may
       # name a commit that reached main through neither pull_request nor push. These ask the
@@ -524,8 +548,10 @@ jobs:
           python3 scripts/check-workflow-steps.py --self-test
           python3 scripts/verify-android-elf.py --self-test
           python3 scripts/verify-server-tree.py --self-test
+          python3 scripts/verify-nls-parity.py --self-test
           python3 scripts/check-patch-fingerprints.py --self-test
           python3 scripts/check-editcontext-sync.py --self-test
+          python3 scripts/check-asset-table.py --self-test
           python3 scripts/patch-venv-home.py --self-test
           python3 scripts/gen-glibc-forwarders.py --self-test
           python3 scripts/test-language-detection.py
@@ -536,6 +562,8 @@ jobs:
           python3 scripts/test-copilot-compile-guard.py
           python3 scripts/test-patch-sysroot-paths.py
           python3 scripts/test-exec-trampoline.py
+          python3 scripts/test-move-noreplace.py
+          python3 scripts/test-musl-loader.py
           python3 scripts/test-selfexe-shim.py
           python3 scripts/test-check-server-published.py
           python3 scripts/test-extension-updates.py
@@ -576,7 +604,7 @@ jobs:
             toolchains/build/npm/
             toolchains/extensions/
             toolchains/musl/
-          key: downloads-${{ hashFiles('VSCODE_VERSION', 'VSCODE_COMMIT', 'patches/**', 'branding/**', 'scripts/build-vscode-oss.sh', 'scripts/patch-js-debug-env.py', 'scripts/patch-language-detection.py', 'scripts/test-language-detection.py', '.github/workflows/build-vscode-oss.yml', 'scripts/fetch-vscode-oss.sh', 'scripts/verify-server-tree.py', 'scripts/lib/termux-packages.sh', 'scripts/download-termux-tools.sh', 'scripts/download-node.sh', 'scripts/patch-default-shell.py', 'scripts/download-npm.sh', 'scripts/download-python.sh', 'scripts/download-extensions.sh', 'scripts/download-musl-loader.sh', 'scripts/verify-termux-index.sh', 'scripts/termux-repo-key.asc', 'scripts/alpine-devel-616ae350.rsa.pub', 'scripts/verify-android-elf.py') }}
+          key: downloads-${{ hashFiles('VSCODE_VERSION', 'VSCODE_COMMIT', 'patches/**', 'branding/**', 'scripts/build-vscode-oss.sh', 'scripts/patch-js-debug-env.py', 'scripts/patch-language-detection.py', 'scripts/test-language-detection.py', '.github/workflows/build-vscode-oss.yml', 'scripts/fetch-vscode-oss.sh', 'scripts/verify-server-tree.py', 'scripts/lib/termux-packages.sh', 'scripts/download-termux-tools.sh', 'scripts/download-node.sh', 'scripts/patch-default-shell.py', 'scripts/patch-ssh-program.py', 'scripts/download-npm.sh', 'scripts/download-python.sh', 'scripts/download-extensions.sh', 'scripts/download-musl-loader.sh', 'scripts/verify-termux-index.sh', 'scripts/termux-repo-key.asc', 'scripts/alpine-devel-616ae350.rsa.pub', 'scripts/verify-android-elf.py') }}
           restore-keys: |
             downloads-
 
@@ -691,6 +719,11 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
         run: bash scripts/build-claude-shim.sh
 
+      - name: Build the move helper
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: bash scripts/build-move-noreplace.sh
+
       # Runs where the libraries actually exist, which lint.yml is not: it
       # builds stub assets, and a stub tree has nothing to attribute. Berkeley
       # DB shipped under AGPL-3.0 for every release before this check existed,
@@ -754,6 +787,16 @@ jobs:
             exit 1
           fi
           echo "server-main.js present; libnode.so $libnode_size bytes"
+          # OpenSSL's legacy provider, which the app names through OPENSSL_MODULES. An
+          # absent file is a quiet failure: the variable names an empty directory and
+          # Python's cryptography warns at every import that the provider failed to
+          # load, with the build green. download-termux-tools.sh places it, and its
+          # own step fails first, but a cache restore skips that script.
+          legacy=android/app/src/main/assets/usr/lib/ossl-modules/legacy.so
+          if [ ! -s "$legacy" ]; then
+            echo "::error::$legacy is missing or empty; OPENSSL_MODULES would name a directory with no provider."
+            exit 1
+          fi
 
       # Reads the packaged jniLibs, so it belongs here rather than with the
       # source-only checks: the directory is empty until the download scripts
@@ -798,7 +841,11 @@ jobs:
       # so the figure that decides the storage pre-flight was measured by nobody.
       - name: Run unit tests
         working-directory: android
-        run: ./gradlew testDebugUnitTest
+        # Recheck the fetched server and packs rather than restoring cached results.
+        run: ./gradlew testDebugUnitTest --rerun
+
+      - name: Check unit test skips
+        run: python3 scripts/check-unit-test-skips.py android/app/build/test-results/testDebugUnitTest
 
       # The other half of what lint.yml is for. The block above re-runs its
       # python and node gates on a tag, and stopped short of the task the
@@ -815,6 +862,17 @@ jobs:
       - name: Run lint
         working-directory: android
         run: ./gradlew lint
+
+      # Lint cannot fail on this one. The Play SDK Index ids are informational in
+      # android/app/build.gradle.kts so that a label Google sets on its own
+      # schedule cannot turn every build red, and lint has no setting that keeps
+      # the blocking label an error, so a dependency Play Console refuses passes
+      # the step above. Lint still writes it into the report, and a tag is the
+      # last moment to stop it before the GitHub release is public and the store
+      # upload is refused. Here and not in lint.yml, because a pull request is
+      # not where a label Google added overnight should be answered.
+      - name: Refuse a dependency Play Console would block
+        run: python3 scripts/check-lint-baseline.py --play-console-labels android/app/build/reports
 
       # The last thing build.yml does that a tag did not. Nothing runs the
       # instrumented suite -- no runner measured here can, see
@@ -873,6 +931,13 @@ jobs:
           VSCODROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew assembleRelease
 
+      # The core figures the documents quote, against the APK just built: the bytes the
+      # app extracts (assets, without the translation bundles setup never unpacks) and the
+      # size of the download. The totals with toolchains are built on the first of them, so
+      # this is what keeps them honest as the editor tree grows.
+      - name: Check the documented core sizes against the APK
+        run: python3 scripts/check-size-claims.py --apk android/app/build/outputs/apk/release/app-release.apk
+
       # The same gate as above, and this is the run that can see the toolchains.
       # Their manifests are written by "Download toolchain assets" and are
       # gitignored, so the earlier run reported "0 toolchain libraries" on a tag
@@ -928,6 +993,13 @@ jobs:
           python3 scripts/write-build-manifest.py -o build-manifest.txt
           cat build-manifest.txt
 
+      # The user guide's Bundled Tools list names each tool's version by hand,
+      # and what ships is whatever the Termux index held when the downloads ran.
+      # The manifest just written is the one record of that, so this is the one
+      # place the two can be compared.
+      - name: Hold the user guide's tool versions to what this build resolved
+        run: python3 scripts/check-guide-versions.py build-manifest.txt
+
       # Built here rather than on a maintainer's machine. While the server was a
       # pre-built download the host made no difference; building Code - OSS from
       # source, it decides the contents (@vscode/ripgrep's postinstall branches on
@@ -951,6 +1023,16 @@ jobs:
           VSCODROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew bundleRelease
 
+      # The decoded signing key is read by the two signing builds above and by
+      # nothing after them. It stayed on disk for the rest of the job: through the
+      # packaging scripts, the uploads and the post steps of every third-party
+      # action. Removed here whether or not the builds succeeded. Between the two
+      # builds it is still on disk while this repository's own checks run, none
+      # of which reads it.
+      - name: Remove the decoded keystore
+        if: always()
+        run: rm -f android/keystore.jks
+
       # The merged half of the permission check, asked of the artefact rather
       # than of a task name. The step before the downloads runs the same script
       # on a bare checkout, where only the committed manifest exists; this one
@@ -969,6 +1051,14 @@ jobs:
       # a second and depends on no task name at all.
       - name: Check the shipped permissions against the privacy policy
         run: python3 scripts/check-permission-claims.py --require-merged
+
+      # First-run setup tells a file from a folder by opening the entry, and
+      # lists an entry only when it does not open or opens empty. That holds
+      # while no asset path is both. The asset merge writes one directory tree,
+      # which cannot hold both, so the finished bundle is asked rather than the
+      # sources, which could never answer yes.
+      - name: Refuse an asset path that is both a file and a folder
+        run: python3 scripts/check-asset-table.py android/app/build/outputs/bundle/release/app-release.aab
 
       # The native debug symbols Play asks for. ndk.debugSymbolLevel stays
       # on in build.gradle.kts and AGP embeds whatever it finds into the
@@ -1076,6 +1166,69 @@ jobs:
             fi
           done
 
+      - name: Sign toolchain digest manifest
+        env:
+          TOOLCHAIN_SIGNING_KEY_PEM: ${{ secrets.TOOLCHAIN_SIGNING_KEY_PEM }}
+        run: |
+          verifier=android/app/src/main/kotlin/com/vscodroid/setup/ToolchainManifestVerifier.kt
+          embedded_spki="$(python3 - "$verifier" <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          code = re.sub(
+              r'"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*',
+              lambda m: m.group(0) if m.group(0).startswith('"') else ' ',
+              src,
+              flags=re.S,
+          )
+          matches = re.findall(
+              r'\bconst\s+val\s+TOOLCHAIN_MANIFEST_PUBLIC_KEY_SPKI_BASE64(?:\s*:\s*String)?\s*=\s*"([^"]*)"',
+              code,
+          )
+          if len(matches) != 1:
+              sys.exit(f"::error::Expected exactly 1 TOOLCHAIN_MANIFEST_PUBLIC_KEY_SPKI_BASE64 declaration in {sys.argv[1]}, found {len(matches)}")
+          print("".join(matches[0].split()))
+          PY
+          )"
+          if [ -n "${TOOLCHAIN_SIGNING_KEY_PEM:-}" ]; then
+            sig_tmp="$(mktemp -d)"
+            trap 'rm -rf "$sig_tmp"' EXIT
+            (
+              umask 077
+              printf '%s\n' "$TOOLCHAIN_SIGNING_KEY_PEM" > "$sig_tmp/key.pem"
+            )
+            openssl pkey -in "$sig_tmp/key.pem" -pubout -outform DER -out "$sig_tmp/pub.der"
+            actual_spki="$(python3 - "$sig_tmp/pub.der" <<'PY'
+          import base64, pathlib, sys
+          der = pathlib.Path(sys.argv[1]).read_bytes()
+          prefix = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")
+          if len(der) != 91 or not der.startswith(prefix):
+              sys.exit("::error::TOOLCHAIN_SIGNING_KEY_PEM is not an uncompressed NIST P-256 (prime256v1) key.")
+          print(base64.b64encode(der).decode("ascii"))
+          PY
+          )"
+            openssl dgst -sha256 -sign "$sig_tmp/key.pem" \
+              -out toolchain-zips/toolchains.sha256.sig \
+              toolchain-zips/toolchains.sha256
+            openssl pkey -pubin -inform DER -in "$sig_tmp/pub.der" -out "$sig_tmp/pub.pem"
+            openssl dgst -sha256 -verify "$sig_tmp/pub.pem" \
+              -signature toolchain-zips/toolchains.sha256.sig \
+              toolchain-zips/toolchains.sha256
+            if [ -z "$embedded_spki" ]; then
+              echo "::error::TOOLCHAIN_SIGNING_KEY_PEM is configured, but TOOLCHAIN_MANIFEST_PUBLIC_KEY_SPKI_BASE64 in $verifier is empty."
+              exit 1
+            fi
+            if [ "$embedded_spki" != "$actual_spki" ]; then
+              echo "::error::Embedded SPKI in $verifier does not match TOOLCHAIN_SIGNING_KEY_PEM."
+              exit 1
+            fi
+            echo "Signed and self-verified toolchain-zips/toolchains.sha256.sig against embedded P-256 key"
+          elif [ -n "$embedded_spki" ]; then
+            echo "::error::$verifier embeds a manifest signing public key, but TOOLCHAIN_SIGNING_KEY_PEM secret is not configured."
+            exit 1
+          else
+            echo "::notice::TOOLCHAIN_SIGNING_KEY_PEM is not configured; skipping toolchains.sha256.sig generation."
+          fi
+
       # Reporting the sizes was all this did, and `ls a b c | awk` reports awk's
       # exit status, so a path that stopped matching printed one row fewer and
       # passed. Nothing further down disagreed: the upload below only warned, the
@@ -1107,6 +1260,30 @@ jobs:
               missing=1
             fi
           done
+          embedded_spki="$(python3 - android/app/src/main/kotlin/com/vscodroid/setup/ToolchainManifestVerifier.kt <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          code = re.sub(
+              r'"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*',
+              lambda m: m.group(0) if m.group(0).startswith('"') else ' ',
+              src,
+              flags=re.S,
+          )
+          matches = re.findall(
+              r'\bconst\s+val\s+TOOLCHAIN_MANIFEST_PUBLIC_KEY_SPKI_BASE64(?:\s*:\s*String)?\s*=\s*"([^"]*)"',
+              code,
+          )
+          if len(matches) != 1:
+              sys.exit(f"::error::Expected exactly 1 TOOLCHAIN_MANIFEST_PUBLIC_KEY_SPKI_BASE64 declaration in {sys.argv[1]}, found {len(matches)}")
+          print("".join(matches[0].split()))
+          PY
+          )"
+          if [ -f toolchain-zips/toolchains.sha256.sig ]; then
+            wc -c < toolchain-zips/toolchains.sha256.sig | awk '{ printf "  %8.1f MiB  %s\n", $1/1048576, "toolchain-zips/toolchains.sha256.sig" }'
+          elif [ -n "$embedded_spki" ]; then
+            echo "::error::toolchain-zips/toolchains.sha256.sig was not produced even though a manifest signing public key is embedded."
+            missing=1
+          fi
           [ "$missing" -eq 0 ]
 
       # mapping.txt is in that list because R8 runs on this build type and on no
@@ -1146,6 +1323,7 @@ jobs:
             android/app/build/outputs/mapping/release/mapping.txt
             toolchain-zips/*.zip
             toolchain-zips/toolchains.sha256
+            toolchain-zips/toolchains.sha256.sig
             android/app/build/outputs/bundle/release/app-release-symbols.zip
             build-manifest.txt
 
@@ -1236,6 +1414,40 @@ jobs:
           # published without the record and nothing would say so.
           ls -la
           test -f build-manifest.txt
+          test -f toolchain-zips/toolchains.sha256
+          embedded_spki="$(python3 - ../android/app/src/main/kotlin/com/vscodroid/setup/ToolchainManifestVerifier.kt <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          code = re.sub(
+              r'"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*',
+              lambda m: m.group(0) if m.group(0).startswith('"') else ' ',
+              src,
+              flags=re.S,
+          )
+          matches = re.findall(
+              r'\bconst\s+val\s+TOOLCHAIN_MANIFEST_PUBLIC_KEY_SPKI_BASE64(?:\s*:\s*String)?\s*=\s*"([^"]*)"',
+              code,
+          )
+          if len(matches) != 1:
+              sys.exit(f"::error::Expected exactly 1 TOOLCHAIN_MANIFEST_PUBLIC_KEY_SPKI_BASE64 declaration in {sys.argv[1]}, found {len(matches)}")
+          print("".join(matches[0].split()))
+          PY
+          )"
+          if [ -n "$embedded_spki" ]; then
+            test -f toolchain-zips/toolchains.sha256.sig
+          fi
+
+      - name: Check whether release notes already exist
+        id: release-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if body="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""' 2>/dev/null)" && [ -n "$(printf '%s' "$body" | tr -d '[:space:]')" ]; then
+            echo "generate=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "generate=true" >> "$GITHUB_OUTPUT"
+          fi
 
       # mapping.txt is attached to the release rather than left as a workflow
       # artifact, and the reason is lifetime: an artifact expires, 90 days by
@@ -1256,7 +1468,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          generate_release_notes: true
+          generate_release_notes: ${{ steps.release-notes.outputs.generate == 'true' }}
           # Defaults to false, which is how a release publishes one asset short
           # and stays green. Per pattern rather than per release, the action
           # fails if ANY glob below matches nothing, which is what these need:
@@ -1276,7 +1488,7 @@ jobs:
             artifacts/**/*.apk
             artifacts/**/*.aab
             artifacts/**/toolchain_*.zip
-            artifacts/**/toolchains.sha256
+            artifacts/**/toolchains.sha256*
             artifacts/**/mapping.txt
             artifacts/**/app-release-symbols.zip
             artifacts/checksums.sha256

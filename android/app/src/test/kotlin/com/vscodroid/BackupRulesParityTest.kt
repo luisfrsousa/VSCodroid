@@ -12,7 +12,7 @@ import javax.xml.parsers.DocumentBuilderFactory
  * different files.
  *
  * Android 11 and below read `android:fullBackupContent`; Android 12 and above
- * read `android:dataExtractionRules`. With `minSdk` 30 both are live, and an
+ * read `android:dataExtractionRules`. With `minSdk` 29 both are live, and an
  * app whose rules disagree backs up one set on one release and another on the
  * next. The set that matters is what is NOT in them: the SSH key generated
  * without a passphrase and the server's connection token sit under `home/` and
@@ -74,10 +74,18 @@ class BackupRulesParityTest {
     fun `the application names both files, so neither release falls back to everything`() {
         val application = root(manifest).getElementsByTagName("application").item(0) as Element
         assertEquals("@xml/backup_rules", application.getAttribute("android:fullBackupContent")) {
-            "Android 11 reads android:fullBackupContent, and without it backs up the whole data directory"
+            "Android 10 and 11 read android:fullBackupContent, and without it back up the whole data directory"
         }
         assertEquals("@xml/data_extraction_rules", application.getAttribute("android:dataExtractionRules")) {
             "Android 12 and above read android:dataExtractionRules, and without it back up the whole data directory"
+        }
+    }
+
+    @Test
+    fun `cloud backup requires client-side encryption capabilities`() {
+        val cloud = section("cloud-backup")
+        assertEquals("true", cloud.getAttribute("disableIfNoEncryptionCapabilities")) {
+            "cloud-backup must set disableIfNoEncryptionCapabilities=\"true\" so settings are not uploaded unencrypted"
         }
     }
 }

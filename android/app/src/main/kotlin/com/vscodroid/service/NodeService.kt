@@ -25,6 +25,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.Executor
 import androidx.core.content.edit
 import android.annotation.SuppressLint
 
@@ -39,8 +40,11 @@ import android.annotation.SuppressLint
  * coming, which is the exact lie the give-up page exists to replace. A parallel
  * boolean would have been the same fact in two fields, kept in step by hand at
  * the four sites that write it.
+ *
+ * [topic] names a notice that stops being true later, so a screen can take it back by
+ * that rather than by its text, which a change of language alters.
  */
-data class StartupNotice(val message: String, val terminal: Boolean)
+data class StartupNotice(val message: String, val terminal: Boolean, val topic: String? = null)
 
 /**
  * Foreground Service that owns the Node.js server process.
@@ -57,18 +61,19 @@ data class StartupNotice(val message: String, val terminal: Boolean)
  * any bound clients because it is started as a foreground service.
  *
  * Threading: the state this service keeps for itself, namely [restartCount],
- * [lastReadyAt], [isServiceRunning], [launchJob], [runId], [failureRaised] and
- * [startupNotice], is touched only from [serviceScope]'s dispatcher, which is
- * the main thread. Service lifecycle callbacks already arrive there; the one
- * caller that does not is the watchdog, and [setupProcessCallbacks] hands its
- * report to the scope rather than acting on the watchdog thread.
+ * [lastReadyAt], [isServiceRunning], [launchJob], [runId], [failureRaised],
+ * [startupNotice] and [stopInFlight], is touched only on the main thread, which
+ * is [serviceScope]'s dispatcher. Service lifecycle callbacks already arrive
+ * there; the callers that do not are the watchdog, whose report
+ * [setupProcessCallbacks] hands to the scope, and the stop thread, whose end
+ * [shutdown] hands to the main executor.
  */
 // InlinedApi: FOREGROUND_SERVICE_TYPE_SPECIAL_USE is an int constant that the
 // compiler inlines, so no field is looked up at run time and no release below 34
 // can fail on it. It is passed to ServiceCompat.startForeground, which is what
 // decides whether the platform is told a type at all: androidx.core 1.19.0
 // masks the type with 0xFF from API 29 to 33 (read from its bytecode), so on
-// Android 11 to 13 `specialUse` becomes 0 and the platform is told none, a value
+// Android 10 to 13 `specialUse` becomes 0 and the platform is told none, a value
 // the manifest's declared type always contains. The manifest declares the type
 // for every release, and the permissions it names are held where they exist.
 @SuppressLint("InlinedApi")
@@ -142,6 +147,12 @@ class NodeService : Service() {
     private var failureRaised = false
 
     private var startupNotice: StartupNotice? = null
+
+    /**
+     * Whether the stop the notification asked for is still ending the server off the main thread. See [shutdown].
+     * While it is, a crash report or a retry spends nothing and schedules nothing ([handleServerCrash]).
+     */
+    private var stopInFlight = false
 
     /**
      * Invoked when the server is healthy and accepting connections. `sameServer` is
@@ -220,7 +231,9 @@ class NodeService : Service() {
 
             StartCommand.SERVE -> {
                 isServiceRunning = true
-                launchServer()
+                // A stop still ending the last server would have this start refused as one
+                // already running; [stopEnded] launches it once that stop is over.
+                if (!stopInFlight) launchServer()
                 START_STICKY
             }
 
@@ -243,12 +256,22 @@ class NodeService : Service() {
                 START_NOT_STICKY
             }
 
+            StartCommand.HOLD_REFUSED -> {
+                Logger.w(tag, "Foreground promotion for first-run setup hold was refused; stopping hold")
+                stopSelf()
+                START_NOT_STICKY
+            }
+
             StartCommand.RELEASE_HOLD -> {
                 if (isServiceRunning) {
                     // A server took over while setup ran, which is the ordinary
                     // path: the hold is already irrelevant and the card is the
                     // server's.
                     START_STICKY
+                } else if (stopInFlight) {
+                    // The stop still running takes the card down when it ends; leaving the
+                    // foreground now would leave its processes to a service on its way out.
+                    START_NOT_STICKY
                 } else {
                     Logger.i(tag, "First-run setup is done; giving the hold back")
                     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -356,14 +379,25 @@ class NodeService : Service() {
      * bind then finds a service that is not ready and waits, with nothing said.
      *
      * Read on the main thread by a newly bound client and written on the main
-     * thread by [launchServer], [awaitLateReadiness], [enterTerminalState] and
-     * the STAND_DOWN arm of [onStartCommand], so it needs no synchronisation of
-     * its own: the same confinement [restartCount] and [launchJob] rely on.
+     * thread by [launchServer], [awaitLateReadiness], [enterTerminalState],
+     * [shutdown] and the STAND_DOWN arm of [onStartCommand], so it needs no
+     * synchronisation of its own: the same confinement [restartCount] and
+     * [launchJob] rely on.
      *
-     * Cleared whenever a start begins and whenever one succeeds, so a reader
-     * that finds something here is looking at the current attempt.
+     * Cleared whenever a start begins, whenever one succeeds and when Stop ends
+     * the run, so a reader that finds something here is looking at the current
+     * attempt.
      */
     fun lastStartupNotice(): StartupNotice? = startupNotice
+
+    /**
+     * The home port this process had to start without, once, or 0; see
+     * [ProcessManager.takeAwayFromHome].
+     *
+     * Not a [StartupNotice]: those mean the server is not serving, and a client that
+     * finds one does not load the editor. This one is said while the editor is up.
+     */
+    fun takeAwayFromHome(): Int = processManager.takeAwayFromHome()
 
     /**
      * Posts the foreground notification again.
@@ -452,10 +486,13 @@ class NodeService : Service() {
             if (forSetup) {
                 // Its own face, because the server one says a server is running
                 // and none is. Same id, so the card the server puts up later
-                // replaces this one rather than arriving beside it.
+                // replaces this one rather than arriving beside it. No Stop on it:
+                // there is no server to stop, and the stop took the service out of
+                // the foreground and ended it, with setup still writing.
                 createNotification(
                     title = getString(R.string.notification_title_setup),
                     text = getString(R.string.notification_text_setup),
+                    offersStop = false,
                 )
             } else {
                 createNotification()
@@ -487,13 +524,25 @@ class NodeService : Service() {
      *
      * [ProcessManager.stopServer] is idempotent (it clears its own process
      * reference), so the call [onDestroy] makes once the activity unbinds costs a
-     * log line and nothing else. That second stop is not merely tolerated: it is
-     * what reaps a process spawned inside the window below.
+     * log line and nothing else. A process that a start spawned while this stop ran
+     * is not left to that second call: [ProcessManager.startServer] looks for a stop
+     * after its spawn and ends the process itself.
      *
-     * The client is told last. Everything here runs on the main thread, and
-     * `MainActivity` answers this callback with `runOnUiThread`, which on the
-     * main thread runs inline, so the notification is taken down and the service
-     * is stopped before anything the activity does can re-enter.
+     * Ending the processes runs on a thread of its own ([stopOffMainThread]), and
+     * the rest in [stopEnded], on the main thread, once that has returned. It can
+     * take seconds: a second for the bootstrap's own exit, the scan for an editor
+     * it left, 300 ms for each such editor's SIGTERM, and up to two seconds for the
+     * gateway to give up a temporary origin. On the main thread that froze the
+     * screen for as long, and a touch in it waited for the system's input timeout.
+     * The foreground card stays up until then, so the system does not cache and
+     * freeze the process with the stop half done; a Stop from the terminal state's
+     * detached card has no such cover, and [ProcessManager.stopServer] says why
+     * that costs little. [serviceScope] cannot carry it: [onDestroy] cancels that.
+     *
+     * The client is told last, in [stopEnded]. `MainActivity` answers that callback
+     * with `runOnUiThread`, which on the main thread runs inline, so the
+     * notification is taken down and the service is stopped before anything the
+     * activity does can re-enter.
      */
     private fun shutdown() {
         Logger.i(tag, "Stop requested from the notification")
@@ -508,7 +557,46 @@ class NodeService : Service() {
         // Without this, stopping during a crash loop and starting again gave
         // whatever was left of the previous run's allowance.
         endFailureEpisode()
-        processManager.stopServer()
+        // And without the last run's startup notice. Only a launch cleared it, and a start that
+        // arrives while this stop runs is launched when the stop ends: a screen that bound meanwhile
+        // read the stopped run's failure or slow start ([lastStartupNotice]) and showed it.
+        startupNotice = null
+        // A second Stop while the first is still ending the server: that one finishes the job.
+        if (stopInFlight) return
+        stopInFlight = true
+        val processes = processManager
+        stopOffMainThread(
+            stop = {
+                try {
+                    processes.stopServer()
+                } finally {
+                    // A temporary origin, taken because home was busy, goes with the stop, also
+                    // one that threw: the process outlives the service, and opening the editor
+                    // again must try home.
+                    processes.releaseAwayOrigin()
+                }
+            },
+            onMain = mainExecutor,
+            ended = ::stopEnded,
+        )
+    }
+
+    /**
+     * The rest of [shutdown], on the main thread once the server is down.
+     *
+     * A start that arrived meanwhile was answered in the foreground and found
+     * [isServiceRunning] false, so it set it and left its launch to this: a launch
+     * then would have found the old server still running and been refused. It
+     * owns the card and the service now, so nothing is taken down and its server
+     * is launched. Setup's hold is not such a start: setup runs only before the
+     * first server of a process.
+     */
+    private fun stopEnded() {
+        stopInFlight = false
+        if (isServiceRunning) {
+            launchServer()
+            return
+        }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         removeNotification()
         stopSelf()
@@ -708,7 +796,8 @@ class NodeService : Service() {
      * budget is gone -- and everything else either retries or leaves.
      */
     private suspend fun retryOrGiveUp() {
-        when (crashAction(isServiceRunning, restartCount)) {
+        // A stop still running owns what comes next: see [handleServerCrash].
+        when (crashAction(isServiceRunning && !stopInFlight, restartCount)) {
             CrashAction.IGNORE -> return
 
             CrashAction.GIVE_UP -> enterTerminalState()
@@ -865,7 +954,7 @@ class NodeService : Service() {
                 // than an ending -- and a message that reads as an ending is how
                 // the whole of this loop stops meaning anything to the person
                 // reading it.
-                reportStartupNotice(getString(R.string.status_server_slow_start))
+                reportStartupNotice(getString(R.string.status_server_slow_start), topic = TOPIC_SLOW_START)
             }
         }
         // "No server of ours" rather than "the process exited", because this loop
@@ -906,9 +995,13 @@ class NodeService : Service() {
         onServerError?.invoke(message)
     }
 
-    private fun reportStartupNotice(message: String, terminal: Boolean = false) {
-        startupNotice = StartupNotice(message, terminal)
-        onServerError?.invoke(message)
+    private fun reportStartupNotice(message: String, terminal: Boolean = false, topic: String? = null) {
+        startupNotice = StartupNotice(message, terminal, topic)
+        // A terminal notice is followed at once by [onServerGaveUp], whose page says it to a client
+        // already bound, and is recorded above for one that binds later. Raised here as well it was a
+        // notice that page took down the moment it came up: a dialog that flashed wherever the text is
+        // too long for a toast.
+        if (!terminal) onServerError?.invoke(message)
     }
 
     /**
@@ -966,8 +1059,11 @@ class NodeService : Service() {
         // the user asked to be rid of. The watchdog suppresses the expected exit
         // itself, but a crash already on its way to this scope when Stop was
         // pressed still lands here; reviving it, or rewriting a notification
-        // that has just been taken down, would both be wrong.
-        val action = crashAction(isServiceRunning, restartCount)
+        // that has just been taken down, would both be wrong. So does one that
+        // lands while that stop still runs after a start arrived: the start set
+        // [isServiceRunning] again and is [stopEnded]'s to launch, and a retry
+        // here would be a second chain beside that launch.
+        val action = crashAction(isServiceRunning && !stopInFlight, restartCount)
         if (action == CrashAction.IGNORE) {
             Logger.i(tag, "Server exit ($exitCode) after the service stopped; nothing to restart")
             return
@@ -1180,6 +1276,9 @@ class NodeService : Service() {
         // crashes got one retry rather than five, and nothing on screen said why.
         // This is the end of a run, and the next one is not a continuation of it.
         endFailureEpisode()
+        // Withdraw gateway routing immediately so clients get HTTP 503 while keeping
+        // the public origin bound for Retry, then reap any lingering child off the main thread.
+        processManager.withdrawForTerminalState()?.let(::reapOffMainThread)
         ServiceCompat.startForeground(
             this,
             VSCodroidApp.NOTIFICATION_ID,
@@ -1221,15 +1320,13 @@ class NodeService : Service() {
      * survivor lost is back and that particular line has nothing left to report.
      * Check those two files before adding one back.
      *
-     * Narrowly the proxy, and not adoption in general. `assets/server.js` still
-     * `require()`s `assets/process-monitor.js` in the BOOTSTRAP rather than
-     * preloading it into the child, so an adopted server does run its whole
-     * session with no process count and no idle language-server marking.
-     * That is a real difference from a spawned session and it is unsurfaced;
-     * whether it deserves a surface at all is a separate question from the one
-     * this line answered. `ProcessManager.isAdopted` is still the right question
-     * for whether we CONTROL the server; it stopped being a question about the
-     * network.
+     * The process monitor follows the same lifecycle: `assets/server.js`
+     * preloads `assets/process-monitor.js` into the editor server
+     * (`server-main.js`) rather than running it inside the bootstrap process,
+     * so process counts and idle language-server marking continue updating
+     * after bootstrap exit and server adoption. `ProcessManager.isAdopted` is
+     * still the right question for whether we CONTROL the server; it is no
+     * longer a question about either the network proxy or process metrics.
      */
     private fun degradableNotificationText(): String = when {
         processManager.heapOverrideIgnored() -> getString(R.string.heap_override_suspended)
@@ -1237,14 +1334,14 @@ class NodeService : Service() {
     }
 
     /**
-     * Builds the notification shown while the server is running, and (with
+     * Builds the notification shown while the server is running, (with
      * [serverRunning] cleared and its own wording) the one left behind after it
-     * has stopped for good.
+     * has stopped for good, and (with [offersStop] cleared) setup's.
      *
-     * Always tapping through to [MainActivity], and always carrying the Stop
-     * action. [serverRunning] governs only whether the notification is ongoing,
-     * one the user cannot dismiss, which is only fair while something is still
-     * running behind it.
+     * Always tapping through to [MainActivity], and carrying the Stop action on
+     * every card but setup's, which has no server behind it. [serverRunning]
+     * governs only whether the notification is ongoing, one the user cannot
+     * dismiss, which is only fair while something is still running behind it.
      *
      * The action used to be withheld from the stopped card, on the reasoning that
      * it is a `PendingIntent.getService` and sending one at a service whose
@@ -1273,6 +1370,7 @@ class NodeService : Service() {
         title: String = getString(R.string.notification_title),
         text: String = degradableNotificationText(),
         serverRunning: Boolean = true,
+        offersStop: Boolean = true,
     ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -1315,16 +1413,18 @@ class NodeService : Service() {
             // a sound, this governs whether it waits.
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
 
-        // On both cards. On the stopped one it is the only route back: see the
-        // KDoc above for what was measured about sending it at a reclaimed
-        // process, and why withholding it left no way out at all.
-        val stopIntent = Intent(this, NodeService::class.java).apply {
-            action = ACTION_STOP
+        // On both of the server's cards. On the stopped one it is the only route
+        // back: see the KDoc above for what was measured about sending it at a
+        // reclaimed process, and why withholding it left no way out at all.
+        if (offersStop) {
+            val stopIntent = Intent(this, NodeService::class.java).apply {
+                action = ACTION_STOP
+            }
+            val pendingStop = PendingIntent.getService(
+                this, 0, stopIntent, PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, getString(R.string.action_stop), pendingStop)
         }
-        val pendingStop = PendingIntent.getService(
-            this, 0, stopIntent, PendingIntent.FLAG_IMMUTABLE
-        )
-        builder.addAction(0, getString(R.string.action_stop), pendingStop)
 
         return builder.build()
     }
@@ -1359,6 +1459,9 @@ class NodeService : Service() {
          * is, because by then the foreground status belongs to the server.
          */
         const val ACTION_RELEASE_HOLD = "com.vscodroid.action.RELEASE_SETUP_HOLD"
+
+        /** The topic of `status_server_slow_start`, which readiness takes back. */
+        const val TOPIC_SLOW_START = "server_slow_start"
     }
 }
 
@@ -1583,12 +1686,15 @@ internal enum class StartCommand {
     /** Promote and hold the process for first-run setup, starting no server. */
     HOLD,
 
+    /** The foreground promotion for first-run setup's hold was refused, so no hold is kept. */
+    HOLD_REFUSED,
+
     /** Give that hold back. */
     RELEASE_HOLD,
 }
 
 /**
- * Which of the four a start command reaches.
+ * Which of the outcomes a start command reaches.
  *
  * Extracted for the reason [launchOutcome] gives: the branch it replaces lived in
  * a `Service` method, and nothing in a plain JVM can build one, so the decision
@@ -1601,10 +1707,12 @@ internal enum class StartCommand {
  * already serving would re-enter the foreground for nothing. Short-circuiting is
  * what is being pinned, so it is expressed where a test can hold it.
  *
- * A refused promotion is [StartCommand.STAND_DOWN] and not a quieter form of
+ * A refused promotion is [StartCommand.STAND_DOWN] for a server start and
+ * [StartCommand.HOLD_REFUSED] for a setup hold, never a quieter form of
  * [StartCommand.SERVE]. The caller has no card, so it has no Stop lever and
  * nowhere to say what happened, and a server started into that has nothing
- * tracking it.
+ * tracking it. A refused setup hold stops quietly without recording a terminal
+ * server-start failure for a server that was never requested.
  */
 internal fun startCommand(
     action: String?,
@@ -1620,11 +1728,43 @@ internal fun startCommand(
     action == NodeService.ACTION_HOLD -> when {
         serviceRunning -> StartCommand.ALREADY_SERVING
         promote() -> StartCommand.HOLD
-        else -> StartCommand.STAND_DOWN
+        else -> StartCommand.HOLD_REFUSED
     }
     serviceRunning -> StartCommand.ALREADY_SERVING
     promote() -> StartCommand.SERVE
     else -> StartCommand.STAND_DOWN
+}
+
+/**
+ * Runs [stop] on a thread of its own and then [ended] through [onMain], also when
+ * [stop] throws, an error as much as an exception: the service is still to be
+ * stopped, and a throw left on that thread would end the process, turning the
+ * person's Stop into a crash. [NodeService.shutdown] says why the stop leaves the
+ * main thread.
+ */
+internal fun stopOffMainThread(stop: () -> Unit, onMain: Executor, ended: () -> Unit) {
+    Thread({
+        try {
+            stop()
+        } catch (e: Throwable) {
+            Logger.e("NodeService", "Stopping the server failed", e)
+        } finally {
+            onMain.execute(ended)
+        }
+    }, "server-stop").start()
+}
+
+private fun reapOffMainThread(reap: () -> Unit) {
+    Thread({
+        try {
+            reap()
+        } catch (e: Throwable) {
+            Logger.e("NodeService", "Reaping the terminal server failed", e)
+        }
+    }, "server-terminal-reap").apply {
+        isDaemon = true
+        start()
+    }
 }
 
 /** What a crash report gets. */

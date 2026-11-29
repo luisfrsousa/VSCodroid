@@ -86,6 +86,24 @@ class ToolchainPickerAdapter(
     }
 
     /**
+     * MANAGER mode: a cancelled download whose end is still to be reported.
+     *
+     * See [ToolchainCardState.setCancelling] for why the card offers nothing until it is, and when.
+     */
+    fun setCancelling(packName: String, transferId: Long?): Boolean {
+        if (!cards.setCancelling(packName, transferId)) return false
+        val pos = cards.positionOf(packName)
+        if (pos >= 0) notifyItemChanged(pos, PAYLOAD_REBIND)
+        return true
+    }
+
+    /** MANAGER mode: see [ToolchainCardState.endCancelWaits]. */
+    fun endCancelWaits() {
+        cards.endCancelWaits()
+        notifyItemRangeChanged(0, itemCount, PAYLOAD_REBIND)
+    }
+
+    /**
      * MANAGER mode: replaces the downloads this screen was never told about.
      *
      * See [ToolchainCardState.setDownloading]. Called when the screen starts,
@@ -161,8 +179,8 @@ class ToolchainPickerAdapter(
         // ToolchainCardState.toggleSelection refuses it too; that is the half a
         // test can drive, this is the half the user sees.
         //
-        // Drawn rather than dropped from the grid: two cards are the whole list,
-        // and one going missing reads as a build that withdrew the toolchain.
+        // Drawn rather than dropped from the grid: the picker offers only a few
+        // cards, and one going missing reads as a build that withdrew the toolchain.
         // Every field is set on both paths because a recycled holder arrives
         // carrying the previous card's badge, listener and clickability.
         if (state.badge == ToolchainBadge.INSTALLED) {

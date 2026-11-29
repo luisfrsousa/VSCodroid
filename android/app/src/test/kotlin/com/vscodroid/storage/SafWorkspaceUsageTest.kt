@@ -90,7 +90,7 @@ class SafWorkspaceUsageTest : SafInitialSyncTestBase() {
         assertTrue(SafSyncEngine(context).holdsOnlyVouchedCopies(mirror))
         assertTrue(record.isFile)
         assertTrue(manager.hasPersistedPermission(folder))
-        assertEquals(setOf(mirror.name, record.name), mirror.parentFile.list()!!.toSet())
+        assertEquals(setOf(mirror.name, record.name, sortedMark.name), mirror.parentFile.list()!!.toSet())
     }
 
     private fun worker(name: String, work: () -> Unit) = Worker(name, work).also { workers.add(it) }
@@ -337,6 +337,40 @@ class SafWorkspaceUsageTest : SafInitialSyncTestBase() {
         assertTrue(initBridgeBody.contains("applicationContext"))
         assertTrue(initBridgeBody.contains("R.string.saf_workspace_multiple_folders"))
         assertTrue(initBridgeBody.contains("published"))
+    }
+
+    @Test
+    fun `openRecentFolder claims the mirror only when the folder grant is still held`() {
+        val security = mockk<SecurityManager>()
+        every { security.validateToken("valid") } returns true
+        val opened = mutableListOf<Uri>()
+        val bridge = AndroidBridge(
+            context,
+            security,
+            mockk<ClipboardBridge>(relaxed = true),
+            onBackPressed = { false },
+            onMinimize = {},
+            safManager = replacement,
+            onOpenRecentFolder = { opened += it },
+        )
+        granted.set(false)
+        assertFalse(replacement.hasPersistedPermission(folder))
+
+        bridge.openRecentFolder("valid", folder.toString())
+
+        assertEquals(listOf(folder), opened)
+        assertTrue(
+            manager.reclaimMirror(mirror.name, force = true) >= 0L,
+            "openRecentFolder claimed a mirror whose folder grant was already revoked",
+        )
+
+        assertTrue(mirror.mkdirs())
+        granted.set(true)
+        assertTrue(replacement.hasPersistedPermission(folder))
+
+        bridge.openRecentFolder("valid", folder.toString())
+
+        assertEquals(SafStorageManager.RECLAIM_IN_USE, manager.reclaimMirror(mirror.name, force = true))
     }
 
     private fun finishWorkers() {

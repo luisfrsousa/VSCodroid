@@ -14,6 +14,7 @@ import androidx.browser.customtabs.CustomTabsIntent
 import com.google.android.play.core.assetpacks.model.AssetPackStatus
 import com.vscodroid.R
 import com.vscodroid.authCallbackIsExpected
+import com.vscodroid.callbackSecretMatches
 import com.vscodroid.isExtensionCallback
 import com.vscodroid.setup.ToolchainManager
 import com.vscodroid.setup.ToolchainRegistry
@@ -21,6 +22,7 @@ import com.vscodroid.storage.SafStorageManager
 import com.vscodroid.util.CrashReporter
 import com.vscodroid.util.Logger
 import com.vscodroid.util.StorageManager
+import com.vscodroid.util.redactSecrets
 import com.vscodroid.webview.redactToken
 import com.vscodroid.webview.urlLogLabel
 import org.json.JSONArray
@@ -37,7 +39,11 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.lang.ref.WeakReference
 import java.net.URLEncoder
 import java.util.concurrent.Executor
-import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import androidx.core.net.toUri
 
 /**
@@ -62,6 +68,18 @@ import androidx.core.net.toUri
 private const val KEYGEN_TIMEOUT_SECONDS = 4L
 
 private val PRIVATE_KEY_MODE = setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
+
+/** The name a generation's temporary directory under `filesDir` starts with. */
+private const val KEYGEN_STAGE_PREFIX = ".ssh-keygen-"
+
+/**
+ * The largest file the SSH key methods read as a public key. OpenSSH's largest, a 16384-bit RSA
+ * key, is under 3 KiB with its comment.
+ */
+private const val PUBLIC_KEY_MAX_BYTES = 64 * 1024
+
+/** Android's feature flag for the phantom process restriction. */
+private const val PHANTOM_FLAG = "settings_enable_monitor_phantom_procs"
 
 // The app's umask drops the group and other bits again, as it did for ssh-keygen writing here directly.
 private val PUBLIC_KEY_MODE = PRIVATE_KEY_MODE + setOf(PosixFilePermission.GROUP_READ, PosixFilePermission.OTHERS_READ)
@@ -350,6 +368,8 @@ private const val MAX_QUEUED_DISK_COMMANDS = 4
  * restarts on reload. An address opened later in that document cannot replace
  * either the original secret or its time window. Expired identities stay
  * reserved until the document changes; failed browser launches can roll back.
+ * A launch still waiting when its document is replaced is kept only to explain
+ * a return that arrives too late for any page ([takeReplaced]).
  */
 object AuthTabWindow {
     internal class Launch(val nonce: String, val documentId: String) {
@@ -357,6 +377,7 @@ object AuthTabWindow {
         var registeredAt: Long? = null
         var at: Long? = null
         var expired = false
+        var delivering = false
         var outstanding = 0
         var succeeded = false
     }
@@ -367,8 +388,22 @@ object AuthTabWindow {
         fun isEmpty(): Boolean = launches.isEmpty()
     }
 
+    class Delivery internal constructor(
+        internal val requestId: String, internal val generation: Long, internal val launch: Launch,
+    )
+
+    /** A launch that was still waiting for its return when its page was replaced. */
+    private class Replaced(val requestId: String, val nonce: String, val at: Long)
+
     private val launches = LinkedHashMap<String, Launch>()
     private var generation = 0L
+
+    /**
+     * Launches whose page was replaced before their return arrived, oldest first and at most
+     * [MAX_TRACKED_SIGN_INS]. The workbench that was waiting for them is gone with the page, so
+     * a return for one of them can only be explained, never relayed: see [takeReplaced].
+     */
+    private val replaced = ArrayDeque<Replaced>()
 
     @Synchronized
     fun pageGeneration(): Long = generation
@@ -376,7 +411,28 @@ object AuthTabWindow {
     @Synchronized
     fun beginPage() {
         generation++
+        launches.forEach { (requestId, launch) ->
+            val at = launch.at
+            if (at != null && !launch.expired) replaced.addLast(Replaced(requestId, launch.nonce, at))
+        }
+        while (replaced.size > MAX_TRACKED_SIGN_INS) replaced.removeFirst()
         launches.clear()
+    }
+
+    /**
+     * Whether [requestId] and [nonce] name a launch whose page was replaced while it waited, and
+     * whose window is still open at [nowMillis]. Forgotten as it answers, so each such launch is
+     * explained once. A return without the secret its launch was registered with matches nothing,
+     * so nothing outside the app can make it answer true.
+     */
+    @Synchronized
+    fun takeReplaced(requestId: String, nonce: String?, nowMillis: Long): Boolean {
+        replaced.removeAll { !authCallbackIsExpected(it.at, nowMillis, AUTH_TAB_WINDOW_MILLIS) }
+        val match = replaced.firstOrNull {
+            it.requestId == requestId && callbackSecretMatches(nonce, it.nonce)
+        } ?: return false
+        replaced.remove(match)
+        return true
     }
 
     /**
@@ -412,7 +468,7 @@ object AuthTabWindow {
         val closed = launches.entries.firstOrNull { (_, launch) ->
             val openedAt = launch.at
             val registeredAt = launch.registeredAt
-            launch.expired || (openedAt != null && launch.outstanding == 0 &&
+            launch.expired || (!launch.delivering && openedAt != null && launch.outstanding == 0 &&
                 !authCallbackIsExpected(openedAt, nowMillis, AUTH_TAB_WINDOW_MILLIS)) ||
                 (openedAt == null && launch.outstanding == 0 && registeredAt != null &&
                     nowMillis - registeredAt > AUTH_UNLAUNCHED_GRACE_MILLIS)
@@ -452,6 +508,23 @@ object AuthTabWindow {
     }
 
     @Synchronized
+    fun claimDelivery(requestId: String, pageGeneration: Long, documentId: String, nonce: String?): Delivery? {
+        val launch = launches[requestId] ?: return null
+        if (pageGeneration != generation || launch.documentId != documentId || launch.nonce != nonce ||
+            launch.expired || launch.delivering || launch.at == null) return null
+        launch.delivering = true
+        return Delivery(requestId, generation, launch)
+    }
+
+    @Synchronized
+    fun finishDelivery(delivery: Delivery, delivered: Boolean) {
+        val launch = launches[delivery.requestId]
+        if (delivery.generation != generation || launch !== delivery.launch || !launch.delivering) return
+        launch.delivering = false
+        if (delivered) launch.expired = true
+    }
+
+    @Synchronized
     fun expire(requestId: String) {
         launches[requestId]?.expired = true
     }
@@ -467,6 +540,23 @@ object AuthTabWindow {
 
     @Synchronized
     fun armedReadings(): List<Long> = launches.values.filterNot { it.expired }.mapNotNull { it.at }
+}
+
+internal fun bridgeDiskExecutor(idleMs: Long = 30_000L): ExecutorService =
+    ThreadPoolExecutor(1, 1, idleMs, TimeUnit.MILLISECONDS, LinkedBlockingQueue()) { r ->
+        Thread(r, "bridge-disk").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
+
+/**
+ * Strips the trailing comment field from an OpenSSH public key line, keeping only
+ * `<type> <base64-key>` so personal identifiers such as email or host comments are
+ * not broadcast over the same-origin `BroadcastChannel` relay.
+ */
+internal fun stripSshPublicKeyComment(raw: String): String {
+    val line = raw.trim().lineSequence().firstOrNull()?.trim().orEmpty()
+    if (line.isEmpty()) return ""
+    val parts = line.split(Regex("\\s+"), limit = 3)
+    return if (parts.size >= 2) "${parts[0]} ${parts[1]}" else parts[0]
 }
 
 /**
@@ -518,6 +608,8 @@ class AndroidBridge(
     private val onShowAbout: () -> Unit = {},
     /** Flips and persists whether the Extra Key Row is hidden, answering the new state. */
     private val onToggleExtraKeyRow: () -> Boolean = { false },
+    /** Records and applies whether the status and navigation bars are hidden. */
+    private val onSetFullScreen: (Boolean) -> Unit = {},
     private val safManager: SafStorageManager? = null,
     private val onDownloadNamed: (url: String, fileName: String) -> Unit = { _, _ -> },
     private val onDownloadChunk: (requestId: String, base64: String) -> Boolean = { _, _ -> false },
@@ -538,14 +630,9 @@ class AndroidBridge(
     /**
      * The one thread every disk-walking command runs on.
      *
-     * Single, deliberately. These used to run on the WebView's JavaBridge
-     * thread, which serialises every bridge call, so one at a time is the
-     * ordering they already had and the one their callers were written against;
-     * a pool would let two removals of the same copy overlap. Daemon, so it
-     * never holds the process up. Nothing shuts it down, and the reason that is
-     * bounded rather than a leak is that a bridge is built once per WebView:
-     * only a renderer crash produces a second one, and what the first leaves
-     * behind is an idle thread with no work and no queue.
+     * Single, deliberately: disk commands stay serialized so two removals of the
+     * same copy cannot overlap. Core thread timeout lets an idle thread exit, and
+     * [shutdown] closes the executor when its Activity or WebView is torn down.
      *
      * A constructor argument rather than a private field so that a test can
      * watch it. `BridgeTokenUniformityTest` decides whether a method OBEYED the
@@ -554,12 +641,15 @@ class AndroidBridge(
      * thread, racing the verification. Here the hand-off itself is the signal,
      * and it is recorded on the caller's thread.
      */
-    private val diskWork: Executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "bridge-disk").apply { isDaemon = true }
-    },
+    private val diskWork: Executor = bridgeDiskExecutor(),
     private val onWorkspaceRoots: (Long, List<String>) -> Boolean = { _, _ -> false },
 ) {
     private val tag = "AndroidBridge"
+
+    /** Stops the background disk-work executor when this bridge is detached. */
+    fun shutdown() {
+        (diskWork as? ExecutorService)?.shutdown()
+    }
 
     /**
      * How many commands are queued on or running against [diskWork].
@@ -606,18 +696,24 @@ class AndroidBridge(
                 "queued on the one disk thread")
             return false
         }
-        diskWork.execute {
-            try {
-                val (ok, payload) = try {
-                    work()
-                } catch (e: Exception) {
-                    Logger.e(tag, "A bridge command failed off the caller's thread", e)
-                    false to (e.message ?: "unknown error")
+        try {
+            diskWork.execute {
+                try {
+                    val (ok, payload) = try {
+                        work()
+                    } catch (e: Exception) {
+                        Logger.e(tag, "A bridge command failed off the caller's thread", e)
+                        false to (e.message ?: "unknown error")
+                    }
+                    onAsyncAnswer(replyId, ok, payload)
+                } finally {
+                    queuedDiskWork.decrementAndGet()
                 }
-                onAsyncAnswer(replyId, ok, payload)
-            } finally {
-                queuedDiskWork.decrementAndGet()
             }
+        } catch (_: RejectedExecutionException) {
+            queuedDiskWork.decrementAndGet()
+            Logger.d(tag, "Refusing a storage command: the bridge disk executor is shut down")
+            return false
         }
         return true
     }
@@ -847,9 +943,10 @@ class AndroidBridge(
      * `tag` goes through it too. It is page-supplied and there is no reason it
      * could not carry a URL.
      *
-     * Ceiling, stated because it is wider here than at the other call sites: the
-     * redaction matches the `tkn=` parameter, so a page that prints a bare token,
-     * or one re-encoded as `tkn%3D` inside another parameter, passes through. See
+     * Known credential shapes also pass through [redactSecrets].
+     * The connection-token redaction matches the `tkn=` parameter, so a page
+     * that prints a bare token or one re-encoded as `tkn%3D` inside another
+     * parameter passes through. See
      * [redactToken]. Closing that would mean redacting by the token's value, which
      * this class could do and the webview call sites could not, worth knowing
      * before anyone assumes parity between them.
@@ -857,8 +954,8 @@ class AndroidBridge(
     @JavascriptInterface
     fun logToNative(authToken: String, level: String, tag: String, message: String) {
         if (!security.validateToken(authToken)) return
-        val safeTag = redactToken(tag)
-        val safeMessage = redactToken(message)
+        val safeTag = redactSecrets(redactToken(tag))
+        val safeMessage = redactSecrets(redactToken(message))
         when (level) {
             "debug" -> Logger.d(safeTag, safeMessage)
             "info" -> Logger.i(safeTag, safeMessage)
@@ -954,7 +1051,7 @@ class AndroidBridge(
     fun openRecentFolder(authToken: String, uriString: String) {
         if (!security.validateToken(authToken)) return
         val uri = uriString.toUri()
-        safManager?.let { it.claimMirrorOpen(it.getMirrorDir(uri)) }
+        safManager?.let { if (it.hasPersistedPermission(uri)) it.claimMirrorOpen(it.getMirrorDir(uri)) }
         // Null, and printed as such, only for a bridge built with no SAF manager,
         // which is also a bridge whose open callback defaults to doing nothing.
         // Production has no such caller: `MainActivity` passes both together.
@@ -1072,9 +1169,8 @@ class AndroidBridge(
      * which folder is holding the disk and decide about that folder rather than about
      * a total.
      *
-     * Every copy is walked twice before the list exists, once to size it and once
-     * to ask whether the device folder holds everything in it, so this takes as
-     * long as the disk is big; see [answerLater].
+     * Every copy is walked to size it before the list exists, so this can take
+     * time proportional to its contents; see [answerLater].
      *
      * The posted answer is `[]` when no SAF manager is wired up, which is
      * indistinguishable from an install that has copied no device folder, as it
@@ -1157,6 +1253,78 @@ class AndroidBridge(
         if (!security.validateToken(authToken)) return
         Logger.i(tag, "Opening toolchain settings")
         showToolchainSettings()
+    }
+
+    // -- Phantom process restriction --
+
+    /**
+     * Whether Android's phantom process restriction is on, as far as an app can
+     * tell: `{"state":"on"|"off"|"unknown","sdk":N}`.
+     *
+     * Android 12 and later kill an app's child processes past a system-wide
+     * limit, and the process monitor warns as the count nears it. Since Android
+     * 14 Developer options has **Disable child process restrictions**, which
+     * writes the feature flag override property, and the documented adb route
+     * writes the same flag to Settings.Global; both are read here. A device that
+     * hides the property from apps answers "unknown", never "on", so a user who
+     * turned it off is not told otherwise. Before Android 12 there is no limit.
+     */
+    @JavascriptInterface
+    fun getPhantomProcessRestriction(authToken: String): String {
+        if (!security.validateToken(authToken)) return ""
+        val sdk = android.os.Build.VERSION.SDK_INT
+        if (sdk < android.os.Build.VERSION_CODES.S) return """{"state":"off","sdk":$sdk}"""
+        val values = listOfNotNull(
+            try {
+                android.provider.Settings.Global.getString(context.contentResolver, PHANTOM_FLAG)
+            } catch (_: Exception) {
+                null
+            },
+            try {
+                @Suppress("PrivateApi")
+                Class.forName("android.os.SystemProperties")
+                    .getMethod("get", String::class.java)
+                    .invoke(null, "persist.sys.fflag.override.$PHANTOM_FLAG") as? String
+            } catch (_: Exception) {
+                null
+            },
+        ).map { it.trim().lowercase() }
+        val state = when {
+            "false" in values -> "off"
+            "true" in values -> "on"
+            else -> "unknown"
+        }
+        return """{"state":"$state","sdk":$sdk}"""
+    }
+
+    /**
+     * Opens Developer options, or About phone when Developer options is not
+     * unlocked yet (tapping Build number there unlocks it). Answers which one
+     * opened: "developer", "about", or "" when neither could be.
+     */
+    @JavascriptInterface
+    fun openDeveloperOptions(authToken: String): String {
+        if (!security.validateToken(authToken)) return ""
+        val unlocked = try {
+            android.provider.Settings.Global.getInt(
+                context.contentResolver, android.provider.Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0
+            ) == 1
+        } catch (_: Exception) {
+            false
+        }
+        val tries = buildList {
+            if (unlocked) add(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS to "developer")
+            add(android.provider.Settings.ACTION_DEVICE_INFO_SETTINGS to "about")
+        }
+        for ((action, opened) in tries) {
+            try {
+                context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return opened
+            } catch (_: ActivityNotFoundException) {
+                // The next screen, if any.
+            }
+        }
+        return ""
     }
 
     /** The navigation on its own, so a non-bridge caller can reach it too. */
@@ -1358,6 +1526,19 @@ class AndroidBridge(
         onShowAbout()
     }
 
+    // -- Full screen --
+
+    /**
+     * Hides or shows the system status and navigation bars, and keeps the choice
+     * for the next launch. The page's own full screen request lands here, so the
+     * editor's View > Toggle Full Screen reaches the device and not a browser tab.
+     */
+    @JavascriptInterface
+    fun setFullScreen(authToken: String, on: Boolean) {
+        if (!security.validateToken(authToken)) return
+        onSetFullScreen(on)
+    }
+
     // -- Extra Key Row --
 
     /**
@@ -1379,7 +1560,10 @@ class AndroidBridge(
 
     /**
      * Generates an ed25519 SSH key pair in ~/.ssh/.
-     * Returns JSON: {success: boolean, publicKey?: string, error?: string}
+     * Returns JSON: {success: boolean, publicKey?: string, existed?: boolean, error?: string}
+     *
+     * Returned `publicKey` omits any trailing comment (consistent with [getSshPublicKey] and
+     * [listSshKeys]) while leaving `~/.ssh/id_ed25519.pub` on disk unchanged.
      *
      * Uses the bundled ssh-keygen binary (libssh-keygen.so) via ProcessBuilder.
      * Empty passphrase for mobile UX: keys are protected by app sandbox.
@@ -1396,12 +1580,14 @@ class AndroidBridge(
             val homeDir = "${context.filesDir}/home"
             val sshDir = File(homeDir, ".ssh")
             sshDir.mkdirs()
+            sweepAbandonedKeygenStages()
             val keyFile = File(sshDir, "id_ed25519")
             val pubFile = File("${keyFile.absolutePath}.pub")
 
             // Existing private keys must never be replaced, even if their public file is missing.
-            if (keyFile.exists() && pubFile.isFile) {
-                val pubKey = pubFile.readText().trim()
+            val existingPublic = if (keyFile.exists()) readPublicKeyFile(pubFile) else null
+            if (existingPublic != null) {
+                val pubKey = stripSshPublicKeyComment(existingPublic)
                 result.put("success", true)
                 result.put("publicKey", pubKey)
                 result.put("existed", true)
@@ -1428,7 +1614,7 @@ class AndroidBridge(
             }
 
             val keyComment = if (comment.isBlank()) "vscodroid@android" else comment
-            val temporary = Files.createTempDirectory(context.filesDir.toPath(), ".ssh-keygen-").toFile()
+            val temporary = Files.createTempDirectory(context.filesDir.toPath(), KEYGEN_STAGE_PREFIX).toFile()
             stage = temporary
             val stagedKey = File(temporary, "id_ed25519")
             val stagedPublic = File(temporary, "id_ed25519.pub")
@@ -1465,7 +1651,7 @@ class AndroidBridge(
                 Files.isRegularFile(stagedKey.toPath(), LinkOption.NOFOLLOW_LINKS) &&
                 Files.isRegularFile(stagedPublic.toPath(), LinkOption.NOFOLLOW_LINKS)
             ) {
-                val pubKey = stagedPublic.readText().trim()
+                val pubKey = stripSshPublicKeyComment(stagedPublic.readText())
                 // A concurrent import must not be replaced by the generated pair.
                 if (Files.exists(keyFile.toPath(), LinkOption.NOFOLLOW_LINKS) ||
                     Files.exists(pubFile.toPath(), LinkOption.NOFOLLOW_LINKS)
@@ -1550,6 +1736,54 @@ class AndroidBridge(
         }
     }
 
+    /**
+     * Removes what an earlier generation left in `filesDir/.ssh-keygen-*`. A process that died
+     * while ssh-keygen ran, or a child that could not be stopped, leaves its stage behind with a
+     * private key and no passphrase in it, and nothing else ever looks there. Run before a new
+     * stage is made, from the bridge thread every generation runs on, so a stage found here is not
+     * one in use. A link with the prefix is removed, never followed.
+     */
+    private fun sweepAbandonedKeygenStages() {
+        val leftovers = context.filesDir.listFiles { f -> f.name.startsWith(KEYGEN_STAGE_PREFIX) } ?: return
+        for (stage in leftovers) {
+            try {
+                val path = stage.toPath()
+                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.newDirectoryStream(path).use { entries -> entries.forEach { Files.deleteIfExists(it) } }
+                }
+                Files.deleteIfExists(path)
+            } catch (e: Exception) {
+                Logger.w(tag, "Could not remove an abandoned SSH key stage: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /**
+     * The text of a public key file, or null when [file] is not a regular file or is larger than
+     * [PUBLIC_KEY_MAX_BYTES].
+     *
+     * The SSH key methods run on the bridge thread, which clipboard, storage and toolchain calls
+     * queue behind, and they used to read whatever carried a key's name: a FIFO named `x.pub` held
+     * the open until something wrote to it, which nothing does, and a device or a huge file was read
+     * whole. A link is still followed, because a key kept elsewhere and linked into `~/.ssh` is a
+     * key; what it names has to be a regular file. The type is asked before the open, so only a
+     * file swapped in between, by the app's own processes, could still block it.
+     */
+    private fun readPublicKeyFile(file: File): String? {
+        val path = file.toPath()
+        if (!Files.isRegularFile(path)) return null
+        Files.newInputStream(path).use { input ->
+            val buffer = ByteArray(PUBLIC_KEY_MAX_BYTES + 1)
+            var read = 0
+            while (read < buffer.size) {
+                val n = input.read(buffer, read, buffer.size - read)
+                if (n < 0) break
+                read += n
+            }
+            return if (read > PUBLIC_KEY_MAX_BYTES) null else String(buffer, 0, read, Charsets.UTF_8)
+        }
+    }
+
     private fun stopSshKeygen(process: Process): Boolean {
         var interrupted = Thread.interrupted()
         try {
@@ -1576,13 +1810,20 @@ class AndroidBridge(
 
     /**
      * Reads the SSH public key (~/.ssh/id_ed25519.pub).
-     * Returns the key contents or empty string if not found.
+     * Returns `<type> <key>` with any trailing comment stripped (matching [listSshKeys]),
+     * or an empty string when there is no such file, it cannot be read, or it is not
+     * one [readPublicKeyFile] reads.
      */
     @JavascriptInterface
     fun getSshPublicKey(authToken: String): String {
         if (!security.validateToken(authToken)) return ""
         val pubKeyFile = File("${context.filesDir}/home/.ssh/id_ed25519.pub")
-        return if (pubKeyFile.exists()) pubKeyFile.readText().trim() else ""
+        return try {
+            readPublicKeyFile(pubKeyFile)?.let(::stripSshPublicKeyComment) ?: ""
+        } catch (e: Exception) {
+            Logger.d(tag, "Failed to read the SSH public key: ${e.javaClass.simpleName}")
+            ""
+        }
     }
 
     /**
@@ -1612,9 +1853,10 @@ class AndroidBridge(
         val pubFiles = allFiles.filter { f -> f.name.endsWith(".pub") }
         for (pubFile in pubFiles) {
             try {
-                // The type only, so the comment that follows it is never read.
-                val content = pubFile.readText().trim()
-                val parts = content.split(" ", limit = 2)
+                // The type only, the first word of the first line, so the comment that follows
+                // it is never reported.
+                val content = readPublicKeyFile(pubFile) ?: continue
+                val parts = content.trim().lineSequence().first().split(" ", limit = 2)
                 keys.put(JSONObject().apply {
                     put("name", pubFile.name.removeSuffix(".pub"))
                     put("type", if (parts.isNotEmpty()) parts[0] else "unknown")

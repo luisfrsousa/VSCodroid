@@ -69,15 +69,12 @@ class ExtensionCallbackTest {
     }
 
     @Test
-    fun `the scheme and host are matched exactly`() {
-        // Android lower-cases the scheme and host of an intent URI before it is
-        // matched against a filter, so a comparison that stayed
-        // case-insensitive would be granting nothing and hiding the fact that
-        // the platform already normalised. Stated so the exact match is not
-        // "loosened" later by someone assuming it has to be.
-        assertFalse(isExtensionCallback("VSCodroid", "callback"))
-        assertFalse(isExtensionCallback("vscodroid", "Callback"))
+    fun `the scheme and host are matched case-insensitively while rejecting whitespace`() {
+        assertTrue(isExtensionCallback("VSCodroid", "callback"))
+        assertTrue(isExtensionCallback("vscodroid", "Callback"))
+        assertTrue(isExtensionCallback("VSCODROID", "CALLBACK"))
         assertFalse(isExtensionCallback("vscodroid ", "callback"))
+        assertFalse(isExtensionCallback("vscodroid", " callback"))
     }
 }
 
@@ -338,7 +335,62 @@ class AuthTabWindowTest {
         AuthTabWindow.launched(attempt)
         assertTrue(issueAt("33", 100L + AUTH_TAB_WINDOW_MILLIS + 1))
     }
+
+    // The replaced launches outlive beginPage, which every class here uses as its reset, so
+    // these cases use secrets no other case does.
+
+    private fun launch(id: String, nonce: String, at: Long = 100L) {
+        assertTrue(issue(id, nonce))
+        AuthTabWindow.launched(AuthTabWindow.arm(listOf(id), nonce, at))
+    }
+
+    @Test
+    fun `a launch whose page was replaced is explained once, and only for its own secret`() {
+        val secret = uniqueNonce()
+        launch("7", secret)
+        AuthTabWindow.beginPage()
+
+        assertFalse(AuthTabWindow.takeReplaced("7", uniqueNonce(), 200L), "a return without the launch's secret was explained")
+        assertFalse(AuthTabWindow.takeReplaced("7", null, 200L), "a return with no secret was explained")
+        assertFalse(AuthTabWindow.takeReplaced("8", secret, 200L), "the secret was accepted under another id")
+        assertTrue(AuthTabWindow.takeReplaced("7", secret, 200L))
+        assertFalse(AuthTabWindow.takeReplaced("7", secret, 200L), "a replaced launch was explained twice")
+    }
+
+    @Test
+    fun `a replaced launch past its window, answered or never opened is not explained`() {
+        val late = uniqueNonce()
+        val answered = uniqueNonce()
+        val unopened = uniqueNonce()
+        launch("7", late)
+        launch("8", answered)
+        AuthTabWindow.expire("8")
+        assertTrue(issue("9", unopened))
+        AuthTabWindow.beginPage()
+
+        assertFalse(AuthTabWindow.takeReplaced("7", late, 100L + AUTH_TAB_WINDOW_MILLIS + 1))
+        assertFalse(AuthTabWindow.takeReplaced("8", answered, 200L))
+        assertFalse(AuthTabWindow.takeReplaced("9", unopened, 200L))
+    }
+
+    @Test
+    fun `the replaced launches kept are bounded, the oldest going first`() {
+        val first = (1..32).map { uniqueNonce() }
+        first.forEachIndexed { index, nonce -> launch((index + 1).toString(), nonce) }
+        AuthTabWindow.beginPage()
+        val next = uniqueNonce()
+        launch("1", next)
+        AuthTabWindow.beginPage()
+
+        assertFalse(AuthTabWindow.takeReplaced("1", first[0], 200L), "more than 32 replaced launches are kept")
+        assertTrue(AuthTabWindow.takeReplaced("2", first[1], 200L))
+        assertTrue(AuthTabWindow.takeReplaced("32", first[31], 200L))
+        assertTrue(AuthTabWindow.takeReplaced("1", next, 200L))
+    }
 }
+
+/** A secret no other case uses: a replaced launch is matched on its secret and outlives beginPage. */
+private fun uniqueNonce(): String = java.util.UUID.randomUUID().toString().replace("-", "")
 
 /**
  * Which browser launches arm anything at all.
@@ -683,7 +735,7 @@ class AuthCallbackCallSiteTest {
          */
         val RESOURCE = Regex("""getString\(R\.string\.\w+\)""")
 
-        const val TOAST = "Toast.makeText("
+        const val TOAST = "AppNotices.showNotice("
     }
 
     /**
@@ -999,16 +1051,17 @@ class AuthCallbackCallSiteTest {
             .takeWhile { it != "    }" }
         check(body.isNotEmpty()) { "receiveCallbackIntent not found; this test is measuring nothing" }
 
-        val toasts = body.filter { it.contains("Toast.makeText(") }
+        val toasts = body.filter { it.contains("AppNotices.showNotice(") }
         assertEquals(
-            2, toasts.size,
-            "expected the restart message and the expiry message, found ${toasts.size}: $toasts",
+            3, toasts.size,
+            "expected the restart message (for no page, and for a replaced page) and the " +
+                "expiry message, found ${toasts.size}: $toasts",
         )
 
         val messages = toastMessages(skeleton(body.joinToString("\n")))
         assertEquals(
-            2, messages.size,
-            "expected to read two message arguments, found ${messages.size}: $messages",
+            3, messages.size,
+            "expected to read three message arguments, found ${messages.size}: $messages",
         )
         messages.forEach { message ->
             // A resource lookup counts as fixed text, and only the argumentless
@@ -1254,13 +1307,7 @@ class NavigationTokenLoggingTest {
 
     private val mainActivity = File("src/main/kotlin/com/vscodroid/MainActivity.kt")
 
-    private fun source(): List<String> {
-        check(mainActivity.isFile) {
-            "MainActivity.kt not found at ${mainActivity.absolutePath}, this test " +
-                "would otherwise pass by looking at nothing"
-        }
-        return mainActivity.readLines()
-    }
+    private fun source(): List<String> = SourceScan.readAll(SourceScan.MAIN_ACTIVITY_FILES).lines()
 
     @Test
     fun `no log statement prints a token-bearing value unredacted`() {
@@ -1295,7 +1342,7 @@ class NavigationTokenLoggingTest {
     @Test
     fun `the navigation log prints no query string`() {
         val navigate = SourceScan.withoutComments(
-            SourceScan.body(mainActivity.readText(), "private fun navigateToFolder("),
+            SourceScan.body(mainActivity.readText(), "internal fun navigateToFolder("),
         )
 
         assertTrue(
@@ -1732,7 +1779,7 @@ class RestoreWatcherTest {
  */
 class SyncCancellationTest {
 
-    private val mainActivity = File("src/main/kotlin/com/vscodroid/MainActivity.kt")
+    private val mainActivity = File("src/main/kotlin/com/vscodroid/MainActivitySafCoordinator.kt")
 
     private fun codeLines(): List<String> =
         mainActivity.readLines().filterNot {
@@ -2077,6 +2124,38 @@ class CallbackRelayDecisionTest {
     }
 
     @Test
+    fun `a delivered callback is written only once and a failed write can be retried`() {
+        val view = mockk<android.webkit.WebView>(relaxed = true)
+        val client = mockk<com.vscodroid.webview.VSCodroidWebViewClient>(relaxed = true)
+        val replies = mutableListOf<android.webkit.ValueCallback<String>>()
+        var calls = 0
+        every { view.webViewClient } returns client
+        every { client.authPage(view) } answers {
+            com.vscodroid.webview.VSCodroidWebViewClient.AuthPage(
+                view, AuthTabWindow.pageGeneration(), "http://127.0.0.1:13337",
+            )
+        }
+        every { view.evaluateJavascript(any(), any()) } answers {
+            calls++
+            secondArg<android.webkit.ValueCallback<String>?>()?.let { replies += it }
+        }
+        setField("webView", view)
+        every { activity["handleExtensionCallback"](any<Uri>(), any<String>()) } answers { callOriginal() }
+
+        deliver(payload())
+        deliver(payload())
+        assertEquals(1, calls, "a return already in flight was sent twice")
+        assertEquals(1, replies.size)
+        replies[0].onReceiveValue("false")
+        deliver(payload())
+        assertEquals(2, replies.size, "a failed delivery must be retriable")
+        replies[1].onReceiveValue("true")
+        deliver(payload())
+        assertEquals(2, replies.size, "a delivered return was sent again")
+        assertNull(AuthTabWindow.armedAt(requestId))
+    }
+
+    @Test
     fun `the right secret inside the window is relayed under the same id`() {
         deliver(payload(id = requestId, nonce = secret))
 
@@ -2152,5 +2231,162 @@ class CallbackRelayDecisionTest {
         assertEquals(emptyList<String>(), relayedIds)
         assertEquals(emptyList<String>(), toastMessages)
         assertEquals(1_000L, AuthTabWindow.armedAt(requestId))
+    }
+
+    /**
+     * The page that started the sign-in is replaced inside this Activity, as the reload a
+     * restarted server's announcement starts does in onPageStarted, and workbenchLoaded stays
+     * true through it. Secrets of their own, because a replaced launch outlives beginPage.
+     */
+    private fun launchThenReplacePage(id: String, nonce: String) {
+        assertTrue(AuthTabWindow.register(id, nonce, docId, AuthTabWindow.pageGeneration(), 1_000L))
+        AuthTabWindow.launched(AuthTabWindow.arm(listOf(id), nonce, 1_000L))
+        AuthTabWindow.beginPage()
+    }
+
+    @Test
+    fun `a return for a launch whose page was replaced gives the restart message once`() {
+        val replacedSecret = uniqueNonce()
+        launchThenReplacePage("7", replacedSecret)
+
+        deliver(payload(id = "7", nonce = replacedSecret))
+        deliver(payload(id = "7", nonce = replacedSecret))
+
+        assertEquals(emptyList<String>(), relayedIds)
+        assertEquals(listOf("restarted"), toastMessages)
+    }
+
+    @Test
+    fun `a return naming a replaced launch without its secret raises no message and spends nothing`() {
+        val replacedSecret = uniqueNonce()
+        launchThenReplacePage("7", replacedSecret)
+
+        deliver(payload(id = "7", nonce = uniqueNonce()))
+        deliver(payload(id = "7", nonce = null))
+        assertEquals(emptyList<String>(), toastMessages)
+
+        deliver(payload(id = "7", nonce = replacedSecret))
+        assertEquals(listOf("restarted"), toastMessages)
+        assertEquals(emptyList<String>(), relayedIds)
+    }
+
+    @Test
+    fun `a return for a replaced launch past its window raises no message`() {
+        val replacedSecret = uniqueNonce()
+        launchThenReplacePage("7", replacedSecret)
+        now = 1_000L + AUTH_TAB_WINDOW_MILLIS + 1
+
+        deliver(payload(id = "7", nonce = replacedSecret))
+
+        assertEquals(emptyList<String>(), relayedIds)
+        assertEquals(emptyList<String>(), toastMessages)
+    }
+
+    @Test
+    fun `the new page's own launch under the same id is left to it`() {
+        // The workbench counts its request ids from one on every page, so the first sign-in
+        // after a reload reuses the id of the one the reload cut off.
+        val replacedSecret = uniqueNonce()
+        val currentSecret = uniqueNonce()
+        launchThenReplacePage("7", replacedSecret)
+        assertTrue(AuthTabWindow.register("7", currentSecret, docId, AuthTabWindow.pageGeneration(), 1_200L))
+        AuthTabWindow.launched(AuthTabWindow.arm(listOf("7"), currentSecret, 1_200L))
+
+        deliver(payload(id = "7", nonce = replacedSecret))
+        assertEquals(listOf("restarted"), toastMessages)
+        assertEquals(1_200L, AuthTabWindow.armedAt("7"), "the old return spent the new page's launch")
+
+        deliver(payload(id = "7", nonce = currentSecret))
+        assertEquals(listOf("7"), relayedIds)
+        assertEquals(listOf("restarted"), toastMessages)
+    }
+}
+
+class CallbackSingleUseTest {
+    private val nonce = "a".repeat(32)
+    private val document = "d".repeat(32)
+
+    @BeforeEach
+    fun begin() = AuthTabWindow.beginPage()
+
+    @AfterEach
+    fun finish() = AuthTabWindow.beginPage()
+
+    private fun issue() {
+        assertTrue(AuthTabWindow.register("1", nonce, document, AuthTabWindow.pageGeneration()))
+        AuthTabWindow.launched(AuthTabWindow.arm(listOf("1"), nonce, 100L))
+    }
+
+    private fun claim(
+        id: String = "1", generation: Long = AuthTabWindow.pageGeneration(),
+        documentId: String = document, offered: String = nonce,
+    ): Any? = AuthTabWindow::class.java.getMethod(
+        "claimDelivery", String::class.java, Long::class.javaPrimitiveType, String::class.java, String::class.java,
+    ).invoke(AuthTabWindow, id, generation, documentId, offered)
+
+    private fun complete(delivery: Any, delivered: Boolean) {
+        AuthTabWindow::class.java.getMethod("finishDelivery", delivery.javaClass, Boolean::class.javaPrimitiveType)
+            .invoke(AuthTabWindow, delivery, delivered)
+    }
+
+    @Test
+    fun `delivery is claimed once and failure permits a retry`() {
+        issue()
+        val first = assertNotNullAndReturn(claim())
+        assertNull(claim())
+        complete(first, false)
+        val second = assertNotNullAndReturn(claim())
+        complete(second, true)
+        assertNull(claim())
+        assertNull(AuthTabWindow.armedAt("1"))
+        assertTrue(AuthTabWindow.arm(listOf("1"), nonce, 200L).isEmpty())
+    }
+
+    @Test
+    fun `only the matching live identity can be claimed and an in-flight delivery keeps its slot`() {
+        for (id in 1..32) {
+            assertTrue(AuthTabWindow.register(id.toString(), nonce, document, AuthTabWindow.pageGeneration(), 0L))
+        }
+        AuthTabWindow.launched(AuthTabWindow.arm(listOf("1"), nonce, 100L))
+        val generation = AuthTabWindow.pageGeneration()
+        assertNull(claim(generation = generation - 1))
+        assertNull(claim(documentId = "e".repeat(32)))
+        assertNull(claim(offered = "b".repeat(32)))
+        assertNull(claim(id = "2"))
+        val inFlight = assertNotNullAndReturn(claim())
+        val later = 100L + AUTH_TAB_WINDOW_MILLIS + 1
+        assertFalse(AuthTabWindow.register("33", nonce, document, generation, later))
+        complete(inFlight, false)
+        assertTrue(AuthTabWindow.register("33", nonce, document, generation, later))
+    }
+
+    @Test
+    fun `old completion cannot retire a new page request`() {
+        issue()
+        val old = assertNotNullAndReturn(claim())
+        AuthTabWindow.beginPage()
+        issue()
+        val current = assertNotNullAndReturn(claim())
+        complete(old, true)
+        assertNull(claim())
+        complete(current, false)
+        assertNotNull(claim())
+    }
+
+    @Test
+    fun `the relay claims before writing and finishes from the page result`() {
+        val src = File("src/main/kotlin/com/vscodroid/MainActivity.kt").readText()
+        val body = src.substringAfter("private fun handleExtensionCallback(").substringBefore("\n    /**")
+        val claim = body.indexOf("AuthTabWindow.claimDelivery(")
+        val evaluate = body.indexOf("targetView.evaluateJavascript(")
+        val finish = body.indexOf("AuthTabWindow.finishDelivery(")
+        assertTrue(claim >= 0 && claim < evaluate && evaluate < finish)
+        assertTrue(body.contains("return true;"))
+        assertTrue(body.contains("result == \"true\""))
+    }
+
+    private fun assertNotNullAndReturn(value: Any?): Any {
+        assertNotNull(value)
+        return value!!
     }
 }

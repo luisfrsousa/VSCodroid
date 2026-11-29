@@ -41,15 +41,21 @@ that is not one of three HTML types, logging a warning and carrying on: the
 install then succeeds from PyPI, without the mirror, and nothing looks wrong.
 So the wheels are release assets and this page is published to GitHub Pages.
 
-One kind of entry is not a wheel upstream. psutil publishes no Android wheel,
-and TUR builds none for this Python, but Termux's own `python-psutil` package is
-built for exactly this interpreter. An entry whose `url` is a Termux .deb is
+One kind of entry is not a wheel upstream. psutil and cryptography publish no
+Android wheel, and TUR builds none for this Python, but Termux's own packages of
+them are built for exactly this interpreter. An entry whose `url` is a Termux .deb is
 repacked into a wheel here: the files are Termux's, byte for byte, and only the
 install-time records are dropped and WHEEL and RECORD rewritten. The repack is
 deterministic, so its `sha256` is pinned like any other. The .deb itself is
 checked against Termux's signed index, as every other Termux package in this
 repository is, and the pool keeps only a package's current revision: once
 Termux rebuilds it, the entry has to be re-pinned to the new file.
+
+One wheel is compiled by this repository: cffi, which cryptography cannot be
+imported without and nobody publishes for Android. build-cffi-wheel.py builds it
+once from the inputs its entry's `built-from` pins, and it is uploaded to the
+wheelhouse release; the entry's `url` is that asset. Here it is fetched and
+checked like any mirrored wheel, so nothing in this script compiles.
 
 An entry can also carry `notices`, for a wheel that compiles in third-party code
 whose licence notices it does not carry. The wheel is never repacked to add
@@ -154,9 +160,18 @@ def bundled_python_version():
     later. See check-wheelhouse-abi.py, which is the gate; this is the reader.
     """
     lib = REPO / "android/app/src/main/assets/usr/lib"
-    for path in sorted(lib.glob("libpython3.*.so")):
-        return path.name[len("libpython"):-len(".so")]
-    return None
+    runtimes = sorted(lib.glob("libpython3.*.so"))
+    # More than one is a tree something other than download-python.sh put
+    # together, since it removes the superseded runtime. Taking the first by name
+    # read 3.13 over 3.14, and 3.10 over 3.9, so refuse rather than guess, as
+    # check-wheelhouse-abi.py does.
+    if len(runtimes) > 1:
+        sys.exit(
+            "FAIL more than one Python runtime is in the asset tree: "
+            + ", ".join(p.name for p in runtimes)
+            + "\n     so which one the APK carries cannot be read from it."
+        )
+    return runtimes[0].name[len("libpython"):-len(".so")] if runtimes else None
 
 
 def download(url, dest):
@@ -234,8 +249,23 @@ def repack_termux_deb(deb, name, version, python_version, dest):
     with deb_data_tar(deb) as tar:
         for member in tar.getmembers():
             path = member.name.lstrip("./")
-            if member.isfile() and path.startswith(prefix):
-                files[path[len(prefix):]] = tar.extractfile(member).read()
+            if not path.startswith(prefix) or not (member.isfile() or member.issym() or member.islnk()):
+                continue
+            # A link is carried as the bytes it leads to: a wheel holds no links,
+            # and pip installing one writes a copy, which is what the package
+            # installed by Termux reads through the link. Dropped, it left the
+            # wheel a file short. One whose target the package does not carry,
+            # or that leads to a directory, cannot be carried at all.
+            try:
+                content = tar.extractfile(member)
+            except KeyError:
+                content = None
+            if content is None:
+                sys.exit(
+                    f"FAIL {deb.name} links {path[len(prefix):]} to {member.linkname}, which it does "
+                    "not carry as a file, so a wheel cannot hold it."
+                )
+            files[path[len(prefix):]] = content.read()
 
     # Found rather than spelled, since a project's dist-info directory uses
     # whatever capitalisation and separators its build wrote.
@@ -319,7 +349,8 @@ def check_elves(wheel_path, unpacked):
     for directory in list(DEVICE_LIB_DIRS) + vendor_dirs(unpacked):
         lib_args += ["--lib-dir", str(directory)]
 
-    objects = sorted(unpacked.rglob("*.so"))
+    objects = sorted(p for p in unpacked.rglob("*.so*")
+                     if re.search(r"\.so(?:\.[0-9]+)*$", p.name))
     for obj in objects:
         result = subprocess.run(
             [sys.executable, str(VERIFY_ELF), str(obj), *lib_args],
@@ -413,7 +444,7 @@ def page(entries, release_tag):
         "<title>VSCodroid wheelhouse</title></head>\n<body>\n"
         "<h1>VSCodroid wheelhouse</h1>\n"
         "<p>Prebuilt Android wheels mirrored for the Python VSCodroid bundles.\n"
-        "Not compiled here; the manifest records where each one came from.</p>\n"
+        "Not compiled here, cffi excepted; the manifest records where each one came from.</p>\n"
         + "\n".join(rows)
         + "\n</body></html>\n"
     )

@@ -104,7 +104,7 @@ flowchart TD
       GATEWAY["EditorGateway (app process lifetime)<br/>127.0.0.1:PORT"]
     end
 
-    LIBS["Native Libraries (jniLibs)<br/>libnode.so, libpython.so, libgit.so, libgit-remote-curl.so,<br/>libbash.so, libtmux.so, libmake.so, libripgrep.so,<br/>libssh.so, libssh-keygen.so, libldmusl.so, libexec-trampoline.so"]
+    LIBS["Native Libraries (jniLibs)<br/>libnode.so, libpython.so, libgit.so, libgit-remote-curl.so,<br/>libbash.so, libtmux.so, libmake.so, libripgrep.so,<br/>libssh.so, libssh-keygen.so, libscp.so, libsftp.so, libldmusl.so, libexec-trampoline.so,<br/>libclaude-launch.so, libseccomp-shim.so, libmove-noreplace.so"]
   end
 
   EXTRAROW --> WEBVIEW
@@ -146,8 +146,8 @@ flowchart TD
     end
 
     EXTHOST --> THREAD["Extension Host Thread<br/>Extension A (active)<br/>Extension B (active)<br/>Extension C (idle)"]
-    TERM --> BASH["bash, one per terminal on a real PTY [phantom #2+]"]
-    EXTHOST -. lazy start .-> LS["Language Servers (lazy) [phantom #3+]<br/>tsserver, pylsp (marked idle after 5 min, never killed)"]
+    TERM --> BASH["bash, one per terminal on a real PTY [phantom #4+]"]
+    EXTHOST -. lazy start .-> LS["Language Servers (lazy) [phantom #4+]<br/>tsserver, pylsp (marked idle after 5 min, never killed)"]
   end
 ```
 
@@ -271,7 +271,7 @@ owning extension is what frees a slot.
 - Termux, UserLAnd, and other apps use this approach
 - Requires: Gradle `packagingOptions { jniLibs { useLegacyPackaging = true } }`
 
-**Consequence**: All core binaries (Node.js, Python, Git, bash, tmux, make, ripgrep, ssh) bundled as .so files in the base APK. The four on-demand toolchains, Ruby, Java 25, C/C++ and Codex, are delivered as asset packs via Play Store; the user picks the first three in the first-run toolchain picker (`SplashActivity.showToolchainPicker()`, offered by `continueAfterSetup()` on every launch that gets past setup, until its Continue or Skip button records `toolchain_picker_shown`) and adds Codex from the Toolchains screen, and Play Store downloads them automatically. Toolchains are never inside the APK on any channel: `ToolchainManager.install()` picks a delivery path at runtime, and both paths converge on `installFromDirectory()`, which copies the payload into `filesDir/usr`, chmods the binaries its manifest names, and creates its symlinks, so installed toolchains survive app updates. This decision covers what the app installs. It does not restrict what a user runs: the terminal's exec interceptor starts user programs through `/system/bin/linker64`, which is what `termux-exec` does in the Termux build on Google Play. The C/C++ toolchain is the one pack that depends on it: a compiler forks its linker, so its programs start only through that interceptor and fail where it is off (`"LD_PRELOAD": null`) or absent (an extension that starts a process itself).
+**Consequence**: All core binaries (Node.js, Python, Git, bash, tmux, make, ripgrep, ssh) bundled as .so files in the base APK. The four on-demand toolchains, Ruby, Java 25, C/C++ and Codex, are delivered as asset packs via Play Store; the user picks the first three in the first-run toolchain picker (`SplashActivity.showToolchainPicker()`, offered by `continueAfterSetup()` on every launch that gets past setup until `toolchain_picker_shown` is recorded: by Skip, by a Continue with nothing new to fetch, or by `endDownloadQueue()` where the downloads a Continue started end, and while those run no launch in the same process offers it) and adds Codex from the Toolchains screen, and Play Store downloads them automatically. Toolchains are never inside the APK on any channel: `ToolchainManager.install()` picks a delivery path at runtime, and both paths converge on `installFromDirectory()`, which copies the payload into `filesDir/usr`, chmods the binaries its manifest names, and creates its symlinks, so installed toolchains survive app updates. This decision covers what the app installs. It does not restrict what a user runs: the terminal's exec interceptor starts user programs through `/system/bin/linker64`, which is what `termux-exec` does in the Termux build on Google Play. The C/C++ toolchain is the one pack that depends on it: a compiler forks its linker, so its programs start only through that interceptor and fail where it is off (`"LD_PRELOAD": null`) or absent: an extension that starts a compiler through a shell or by its bare name, and a `"type": "process"` task. An extension that starts one by its full path, without a shell, is given the interceptor and the program's own path by `platform-fix.js` (`throughLinker`, for a Bionic program whose real path is in the app's data directory, unless the start names, runs in or searches `~/.gemini`); that has not been tried with an extension.
 
 ---
 
@@ -287,9 +287,9 @@ owning extension is what frees a slot.
 - System WebView updates automatically via Play Store
 - No additional binary size (Chromium adds 100MB+)
 - WebView on Android is Chromium-based, supports all VS Code needs
-- Minimum WebView 125+: the workbench positions every webview (Markdown preview, extension panels, notebook outputs) with CSS anchor positioning, which Chromium has from 125. Android 13 shipped with 105 and the API 30 emulator image carries 91, so a WebView that never updated is below it
+- Minimum WebView 125+: the workbench positions every webview (Markdown preview, extension panels, notebook outputs) with CSS anchor positioning, which Chromium has from 125. Android 13 shipped with 105 and the API 29 and API 30 emulator images carry 91, so a WebView that never updated is below it
 
-**Trade-off**: Dependent on user's WebView version. Mitigation: a runtime version check (`MainActivity.checkWebViewVersion`) warns below the floor. Just below it the editor still opens, but its webviews stay blank; far below it, such as the 91 an API 30 image ships with, the workbench bundle does not parse and the page stays blank behind the dialog.
+**Trade-off**: Dependent on user's WebView version. Mitigation: a runtime version check (`MainActivity.checkWebViewVersion`) warns below the floor. Just below it the editor still opens, but its webviews stay blank; far below it, such as the 91 an API 29 or API 30 image ships with, the workbench bundle does not parse and the page stays blank behind the dialog.
 
 ---
 
@@ -363,7 +363,7 @@ sequenceDiagram
 
 **Protocol**: VS Code's built-in `IExtHostRpcProtocol` over WebSocket. Binary frames for efficiency.
 
-The relay preserves the HTTP `Host` header and WebSocket bytes without parsing or rewriting them. Each editor run listens on its own filesystem socket under app-private storage. Stopping or replacing that backend leaves the public port bound, so another process cannot take over the workbench origin while the app is alive. With no selected backend, the gateway answers new connections with HTTP 503. A backend restart uses the same public port; a surviving editor remains routed while its exited bootstrap is adopted again.
+The relay preserves the HTTP `Host` header and WebSocket bytes without parsing or rewriting them. Each editor run listens on its own filesystem socket under app-private storage. Stopping or replacing that backend leaves the public port bound, so another process cannot take over the workbench origin while the app is alive. A start that finds the remembered port busy binds another one for that process only and says so when the editor opens; the remembered port stays the one every later start tries first, and a Stop from the notification gives the temporary one up. With no selected backend, the gateway answers new connections with HTTP 503. A backend restart uses the same public port; a surviving editor remains routed while its exited bootstrap is adopted again.
 
 ### 5.2 Kotlin ↔ WebView
 
@@ -464,10 +464,11 @@ flowchart TD
   D --> D5["libtmux.so"]
   D --> D6["libmake.so"]
   D --> D7["libripgrep.so"]
-  D --> D8["libssh.so, libssh-keygen.so"]
+  D --> D8["libssh.so, libssh-keygen.so, libscp.so, libsftp.so"]
   D --> D9["libldmusl.so (musl loader)"]
   D --> D10["libexec-trampoline.so (starts a toolchain command)"]
   D --> D11["libclaude-launch.so, libseccomp-shim.so (start the Claude Code CLI)"]
+  D --> D12["libmove-noreplace.so (moves a device folder's kept copy to a free name)"]
   B --> E["assets/"]
   E --> E1["vscode-reh/ (Code - OSS server, and the web client it serves)"]
   E --> E2["usr/lib/ (libpython3.x.so, ICU, OpenSSL, libc++_shared.so and the rest of Node's dependencies)"]
@@ -538,7 +539,9 @@ existing install's workspace would leave every terminal starting somewhere the e
 Shared storage stopped being the default because it is served through FUSE, which does not
 implement `symlink(2)`, so `npm install` failed there on the first package shipping an
 executable (npm writes `node_modules/.bin/<name>` as a link). Neither location needs a
-permission and no other app can browse either (Android 11 closed `Android/data`), and Clear
+permission, and from Android 11, which closed `Android/data`, no other app can browse either.
+Android 10 leaves that directory open to any app holding the storage permission, so the shared
+location is never used there, whatever is found in it (`Environment.projectsDirFor`). Clear
 Data wipes both; the shared-storage one is also reachable over MTP and by a few OEM file
 managers. Work that has to survive either belongs in a folder opened through the SAF picker.
 
@@ -604,12 +607,12 @@ colour probe's own WebView records nothing.
 |-------|-----------|---------|
 | Android app | Kotlin, compiled to JVM target 17 | The version AGP 9.3.1 brings (`agp` in `android/gradle/libs.versions.toml`) |
 | Build system | Gradle (Kotlin DSL), pinned by the wrapper and its `distributionSha256Sum` | 9.7.1 (`android/gradle/wrapper/gradle-wrapper.properties`) |
-| UI framework | Android View + WebView | API 30-36 |
-| Node.js | Node.js from Termux's `nodejs-lts` package, installed as `libnode.so` by `scripts/download-node.sh` | 24.18.0; the pinned VS Code tag's `remote/.npmrc` `target` names 24.20.0, the same major and so the same `NODE_MODULE_VERSION` |
-| VS Code | Code - OSS, built from MIT source with the diffs in `patches/` | 1.139.1 (pinned in the `VSCODE_VERSION` file at the repo root) |
+| UI framework | Android View + WebView | API 29-36 |
+| Node.js | Node.js from Termux's `nodejs-lts` package, installed as `libnode.so` by `scripts/download-node.sh` | Whatever `nodejs-lts` the Termux index names on the day of the build (24.22.2 in v1.8.0's `build-manifest.txt`); the pinned VS Code tag's `remote/.npmrc` `target` names 24.21.0, the same major and so the same `NODE_MODULE_VERSION` |
+| VS Code | Code - OSS, built from MIT source with the diffs in `patches/` | 1.141.2 (pinned in the `VSCODE_VERSION` file at the repo root) |
 | Extension Host | VS Code Extension Host as a worker_thread (patch `0004`); the Pty Host likewise (patch `0003`) | Same as VS Code |
 | Terminal | node-pty spawning bash on a real PTY (tmux bundled as a standalone tool) | Latest |
-| Toolchain delivery | Play Asset Delivery packs, or `releases/latest` ZIPs for non-Play installs | Ruby, Java 25, C/C++ |
+| Toolchain delivery | Play Asset Delivery packs, or `releases/latest` ZIPs for non-Play installs | Ruby, Java 25, C/C++ and Codex |
 | SCM | Git from Termux, as `libgit.so` and `libgit-remote-curl.so` plus `usr/lib/git-core` | Whatever the Termux index names at build time |
 | Python | Python 3 from Termux, fetched by `scripts/download-python.sh` | Whatever the Termux index names at build time; read it from `assets/usr/lib/libpython*.so` |
 | C++ stdlib | `libc++_shared.so` from Termux's `libc++` package, in `assets/usr/lib` | Whatever `scripts/download-termux-tools.sh` resolves |

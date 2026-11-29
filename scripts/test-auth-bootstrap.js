@@ -5,8 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const source = fs.readFileSync(path.join(__dirname, '../android/app/src/main/kotlin/com/vscodroid/MainActivity.kt'), 'utf8');
-const method = source.slice(source.indexOf('private fun injectBridgeToken()'));
+const source = fs.readFileSync(path.join(__dirname, '../android/app/src/main/kotlin/com/vscodroid/MainActivityPageScripts.kt'), 'utf8');
+const method = source.slice(source.indexOf('internal fun MainActivity.injectBridgeToken()'));
 const marker = '.trimIndent()) { result ->';
 const start = method.indexOf(marker) + marker.length;
 assert.ok(start >= marker.length, 'bootstrap completion callback was not found');
@@ -22,7 +22,8 @@ const callback = method.slice(start, end - 1)
 
 const injections = ['injectSafeAreaCSS', 'injectBridgeRelay', 'injectMemoryPressureHandler',
     'injectTouchTargetCSS', 'injectKeyboardGuard', 'injectTouchContextMenu', 'injectCaretDrag',
-    'injectListEditKeeper', 'injectComposingEnter', 'injectLeaveCurtain', 'injectWindowOpenOverride',
+    'injectListEditKeeper', 'injectComposingEnter', 'injectTerminalTypedCharacters', 'injectLeaveCurtain', 'injectFullScreenShim',
+    'injectWindowOpenOverride',
     'injectClipboardReadFallback', 'injectDownloadCapture'];
 
 function run(code, verdict, { staleView = false, stalePage = false } = {}) {

@@ -23,26 +23,35 @@ on:
       - "docs/site/**"
       - "docs/USER_GUIDE.md"
       - "docs/PRIVACY_POLICY.md"
+      - "CHANGELOG.md"
       - "scripts/build-docs-site.py"
+      - "scripts/fetch-site-live.py"
       - ".github/workflows/pages.yml"
+  # The landing page names the latest release, so the site is built again once
+  # one has been published. `release:` would never fire here: the release is
+  # created with the workflow's own token, and what that token does starts no
+  # other workflow.
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  # Once a week as well, for the star count.
+  schedule:
+    - cron: "17 4 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
   cancel-in-progress: true
 
 jobs:
-  deploy:
-    name: Deploy to GitHub Pages
+  build:
+    name: Build documentation site
+    # A release run that failed published nothing new to show.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
       - name: Checkout
@@ -63,13 +72,34 @@ jobs:
       - name: Render the documents into pages
         run: python3 scripts/build-docs-site.py
 
-      - name: Setup Pages
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - name: Read the latest release and the star count
+        # With the workflow's token: an address without one is answered 60
+        # times an hour, and the runners share theirs.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/fetch-site-live.py
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: docs/site
+
+  # Separate job from build so Pages/OIDC write scopes stay out of build steps
+  # and deploy-pages avoids the immediate post-upload artifact listing race.
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Setup Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Deploy to GitHub Pages
         id: deployment

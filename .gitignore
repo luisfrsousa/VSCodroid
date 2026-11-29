@@ -129,6 +129,7 @@ logs/
 # ===== AI Agents =====
 # Claude Code
 CLAUDE.md
+.agents/
 .claude/
 # Cursor
 .cursor/
@@ -191,3 +192,5 @@ toolchain-zips/
 # the generator exists to remove.
 /docs/site/guide.html
 /docs/site/privacy-policy.html
+/docs/site/changelog.html
+/docs/site/assets/live.json

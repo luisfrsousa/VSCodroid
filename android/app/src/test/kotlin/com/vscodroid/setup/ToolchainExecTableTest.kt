@@ -24,6 +24,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import kotlin.concurrent.thread
 
 /**
  * What `toolchain-exec.tsv` has to contain for a toolchain command to work when
@@ -733,29 +734,6 @@ class ToolchainExecTableTest {
     }
 
     @Test
-    fun `git's own shell commands run through the trampoline and what they source is left alone`() {
-        val gitCore = File(filesDir, "usr/lib/git-core").apply { mkdirs() }
-        File(gitCore, "git-submodule").writeText("#!/bin/sh\n. git-sh-setup\n")
-        File(gitCore, "git-sh-setup").writeText("# sourced, never exec'd\n")
-
-        regenerate()
-
-        val link = File(gitCore, "git-submodule")
-        assertTrue(Files.isSymbolicLink(link.toPath()), "git-submodule is still a script git cannot exec")
-        assertEquals(trampoline, Files.readSymbolicLink(link.toPath()).toString())
-        val kept = File(gitCore, "git-submodule.script")
-        assertEquals("#!/bin/sh\n. git-sh-setup\n", kept.readText(), "the shipped script was not kept")
-        assertTrue(
-            tableLines().contains("git-submodule\t/system/bin/sh\t${kept.absolutePath}"),
-            "no row runs the kept script through the shell:\n" + execTable.readText(),
-        )
-        assertFalse(
-            Files.isSymbolicLink(File(gitCore, "git-sh-setup").toPath()),
-            "a library the scripts source was replaced by a link to a binary",
-        )
-    }
-
-    @Test
     fun `a script an update wrote over the link replaces the kept copy`() {
         gitHelper("ssh-askpass.sh", "old\n")
         regenerate()
@@ -768,6 +746,37 @@ class ToolchainExecTableTest {
 
         assertEquals("new\n", File(gitDist, "ssh-askpass.sh.script").readText())
         assertTrue(Files.isSymbolicLink(File(gitDist, "ssh-askpass.sh").toPath()))
+    }
+
+    /**
+     * The pass runs beside the setup that follows an update: the launch repair queues it as setup
+     * starts, and a removal from the Toolchains screen runs it whenever it is confirmed. Setup's write
+     * of the new script landing between the set-aside and the link was overwritten by the link, and the
+     * earlier build's copy went on running behind it until the next update, since a pass leaves a name
+     * that is already a link alone.
+     */
+    @Test
+    fun `an extraction landing as the pass links a script does not leave the earlier copy kept`() {
+        val askpass = gitHelper("askpass.sh", "old\n")
+        var extraction: Thread? = null
+        every { Os.symlink(any(), File(gitDist, ".askpass.sh.tmp~").absolutePath) } answers {
+            if (extraction == null) {
+                extraction = thread { writeAtomically(askpass) { it.write("new\n".toByteArray()) } }
+                extraction!!.join(500)
+            }
+            Files.createSymbolicLink(Path.of(secondArg<String>()), Path.of(firstArg<String>()))
+            Unit
+        }
+
+        regenerate()
+        extraction!!.join(5_000)
+        regenerate()
+
+        assertEquals(
+            "new\n", File(gitDist, "askpass.sh.script").readText(),
+            "the earlier build's script is the one the link runs",
+        )
+        assertTrue(Files.isSymbolicLink(askpass.toPath()))
     }
 
     @Test
@@ -794,6 +803,100 @@ class ToolchainExecTableTest {
                 Files.isSymbolicLink(File(filesDir, "usr/libexec/tcbin/askpass.sh").toPath()),
             "askpass.sh became a command in every terminal",
         )
+    }
+
+    private val gitCore get() = File(filesDir, "usr/lib/git-core")
+
+    private fun gitCoreScript(name: String, body: String = "#!/system/bin/sh\nexit 0\n") =
+        File(gitCore, name).apply {
+            parentFile?.mkdirs()
+            writeText(body)
+        }
+
+    @Test
+    fun `git core commands use the trampoline while sourced libraries remain readable`() {
+        val commands = listOf(
+            "git-submodule", "git-mergetool", "git-filter-branch", "git-subtree",
+            "git-merge-octopus", "git-merge-one-file", "git-merge-resolve",
+            "git-difftool--helper", "git-quiltimport", "git-request-pull", "git-web--browse",
+        )
+        val libraries = listOf("git-sh-setup", "git-sh-i18n", "git-mergetool--lib")
+        commands.forEach { gitCoreScript(it) }
+        libraries.forEach { gitCoreScript(it, "LIB_VALUE=kept\n") }
+
+        regenerate()
+
+        for (name in commands) {
+            val link = File(gitCore, name)
+            assertTrue(Files.isSymbolicLink(link.toPath()), "$name still needs exec permission on app storage")
+            assertEquals(trampoline, Files.readSymbolicLink(link.toPath()).toString())
+            assertEquals("#!/system/bin/sh\nexit 0\n", File(gitCore, "$name.script").readText())
+            assertTrue(tableLines().any { it.startsWith("$name\t/system/bin/sh\t") },
+                "$name has no system-shell row")
+            assertFalse(Files.exists(File(filesDir, "usr/libexec/tcbin/$name").toPath(), LinkOption.NOFOLLOW_LINKS),
+                "$name should be found through GIT_EXEC_PATH, not a new PATH command")
+        }
+        for (name in libraries) {
+            assertFalse(Files.isSymbolicLink(File(gitCore, name).toPath()), "$name is sourced as text")
+            assertEquals("LIB_VALUE=kept\n", File(gitCore, name).readText())
+            assertFalse(tableLines().any { it.startsWith("$name\t") })
+        }
+    }
+
+    @Test
+    fun `a git core row preserves the command name arguments and library path`() {
+        assumeTrue(File("/bin/sh").canExecute(), "a POSIX host shell is needed")
+        gitCoreScript("git-sh-setup", "LIB_VALUE='from git core'\n")
+        gitCoreScript("git-submodule", """
+            #!/system/bin/sh
+            . "${'$'}GIT_EXEC_PATH/git-sh-setup"
+            printf '%s\n' "${'$'}{0##*/}" "${'$'}@" "${'$'}LIB_VALUE"
+        """.trimIndent() + "\n")
+        regenerate()
+        val row = tableLines().firstOrNull { it.startsWith("git-submodule\t") }
+        assertTrue(row != null, "git-submodule has no executable row")
+        val fields = row!!.split('\t')
+        val process = ProcessBuilder(listOf("/bin/sh") + fields.drop(2) + listOf("two words", "quote'and\"double"))
+            .apply { environment()["GIT_EXEC_PATH"] = gitCore.absolutePath }
+            .redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readText()
+        assertEquals(0, process.waitFor(), output)
+        assertEquals("git-submodule\ntwo words\nquote'and\"double\nfrom git core\n", output,
+            "git-sh-setup uses the original command name and may invoke it again")
+    }
+
+    @Test
+    fun `a refreshed git core script replaces the kept version after extraction`() {
+        gitCoreScript("git-submodule", "#!/system/bin/sh\nprintf old\n")
+        regenerate()
+        File(gitCore, "git-submodule").delete()
+        gitCoreScript("git-submodule", "#!/system/bin/sh\nprintf new\n")
+
+        regenerate()
+
+        assertTrue(Files.isSymbolicLink(File(gitCore, "git-submodule").toPath()))
+        assertEquals("#!/system/bin/sh\nprintf new\n", File(gitCore, "git-submodule.script").readText())
+    }
+
+    @Test
+    fun `git core launch repair keeps helper links and repoints them after reinstall`() {
+        gitCoreScript("git-submodule")
+        gitCoreScript("git-sh-setup", "LIB_VALUE=kept\n")
+        File(gitCore, "gitcore-symlinks").writeText("git-add\n")
+        File(nativeLibDir, "libgit.so").writeText("elf")
+        val originalTarget = File(trampoline).apply { writeText("elf"); setExecutable(false, false) }
+        regenerate()
+
+        FirstRunSetup(context).setupGitCore()
+        regenerate()
+
+        assertTrue(Files.isSymbolicLink(File(gitCore, "git-submodule").toPath()))
+        assertEquals("#!/system/bin/sh\nexit 0\n", File(gitCore, "git-submodule.script").readText())
+        assertFalse(originalTarget.canExecute(), "the launch pass must not chmod the linked native target")
+        nativeLibDir = File(filesDir, "nativeLib-reinstalled").apply { mkdirs() }
+        regenerate()
+        assertEquals(trampoline, Files.readSymbolicLink(File(gitCore, "git-submodule").toPath()).toString())
+        assertEquals("LIB_VALUE=kept\n", File(gitCore, "git-sh-setup").readText())
     }
 
     // The server's command-line client, first on every terminal's PATH. It is a
@@ -1548,6 +1651,38 @@ class ToolchainExecTableTest {
         assertTrue(
             tableLines().contains("javac\t$root/usr/lib/jvm/jdk/bin/javac"),
             "a tool with nothing to add gained arguments:\n" + execTable.readText(),
+        )
+    }
+
+    /**
+     * A JDK launcher row is held to the trampoline's limit as a launcher row is. `java` carries two options of its
+     * own after the manifest's flags, so seven flags made nine arguments, and the trampoline refused the whole row
+     * every time `java` ran from a recipe or a program. The row is declined where it is written, and a tool whose
+     * options still fit keeps its row.
+     */
+    @Test
+    fun `a JDK launcher row the table cannot carry is not written, and one at the limit is`() {
+        every { context.cacheDir } returns File(filesDir, "cache")
+        jdkElfs()
+        fun flags(count: Int) = (1..count).joinToString(",", "\"jvmFlags\":[", "],") { "\"-XX:Flag$it=1\"" }
+        // What `java` adds after the manifest's flags: its home and its temporary directory.
+        val ownOptions = 2
+        stateFile.writeText(jdkRecord(flags(ToolchainManager.MAX_ROW_ARGS - ownOptions + 1)))
+
+        regenerate()
+
+        val rows = toolchainLines().filter { !it.startsWith("\t") }
+        val table = execTable.readText()
+        assertFalse(rows.any { it.startsWith("java\t") }, "a row the trampoline refuses was written:\n$table")
+        assertFalse(rows.any { it.startsWith("jshell\t") }, "a row the trampoline refuses was written:\n$table")
+        assertTrue(rows.any { it.startsWith("javac\t") }, "a tool whose options fit lost its row:\n$table")
+
+        stateFile.writeText(jdkRecord(flags(ToolchainManager.MAX_ROW_ARGS - ownOptions)))
+        regenerate()
+
+        assertEquals(
+            ToolchainManager.MAX_ROW_ARGS + 2, tableLines().single { it.startsWith("java\t") }.split('\t').size,
+            "the control: a row at the limit is written whole",
         )
     }
 

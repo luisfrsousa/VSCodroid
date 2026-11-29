@@ -27,7 +27,13 @@ flowchart TD
     W["WebView (workbench UI)"] <--> |"HTTP + WebSocket on 127.0.0.1"| E["EditorGateway<br/>app-owned loopback endpoint"]
     E <--> |"Private filesystem socket"| N["VS Code Server (vscode-reh)<br/>extension host, terminals, the user's code"]
     N --> |"HTTPS_PROXY"| P["dns-proxy.js<br/>loopback proxy inside the server process"]
+    N --> |"only with vscodroid.antigravity.runEngine on"| R["Antigravity relay inside the server process<br/>127.0.0.1, the port the extension chose; Host check, no token"]
+    W <--> |"extension webview"| R
+    R <--> AG["Antigravity engine, downloaded by its extension<br/>127.0.0.1, a port of its own; its page hands out its key"]
   end
+  X["Other apps on the phone"] -.-> |"loopback TCP"| R
+  X -.-> |"loopback TCP"| AG
+  AG --> |"external HTTPS"| GA["Antigravity's own services"]
   W --> |"external HTTPS: gallery queries, READMEs, icons"| O["Open VSX"]
   P --> |"external HTTPS: VSIX downloads, web extension resources"| O
   N --> |"external HTTPS/SSH"| G["GitHub/GitLab remotes"]
@@ -87,7 +93,7 @@ without the credential minted for that boot, which rides in the proxy URL.
 
 ### 3.1 Network Security
 
-`EditorGateway` keeps the loopback endpoint bound for the app process lifetime, including while the service stops or restarts the editor. Node listens on a separate filesystem socket for each run under app-private storage. The gateway relays HTTP and WebSocket bytes unchanged, including the `Host` header. Backend replacement closes the old run's connections without releasing the public port; with no backend selected, new connections receive HTTP 503. Another app therefore cannot occupy the workbench origin during an editor restart while this app process is alive. The relay preserves the server's connection-token checks.
+`EditorGateway` keeps the loopback endpoint bound for the app process lifetime, including while the service stops or restarts the editor. The one exception is a port taken only because the usual one was busy at start: a Stop from the notification gives it up, so the next start can bind the usual port again; the usual port itself is never given up. Node listens on a separate filesystem socket for each run under app-private storage. The gateway relays HTTP and WebSocket bytes unchanged, including the `Host` header. Backend replacement closes the old run's connections without releasing the public port; with no backend selected, new connections receive HTTP 503. Another app therefore cannot occupy the workbench origin during an editor restart while this app process is alive. Any app on the device can connect to the port, and the gateway relays at most 32 connections at a time, so it does not let another app hold them: with every one in use, a new client takes the place of the oldest connection that another process opened. A connection the app's own process opened, which the page's are because the WebView's network stack runs in that process, is never closed for a new client, and only when all 32 are the app's own is a new client refused with HTTP 503. A connection that has sent nothing 10 seconds after it was admitted is closed, and so is one with no traffic for two minutes. The relay preserves the server's connection-token checks.
 
 | Control                     | Implementation                                                               |
 | --------------------------- | ---------------------------------------------------------------------------- |
@@ -107,7 +113,7 @@ without the credential minted for that boot, which rides in the proxy URL.
 | WebView process isolation            | WebView renderer runs in separate process                                                                                                                                                                                          |
 | AndroidBridge access control         | Every bridge method requires the per-session token and refuses without it; a reflection test fails the build if one is added that does not. There is no origin check -- `@JavascriptInterface` does not carry the caller's origin |
 | Code signing                         | APK/AAB signed with release key                                                                                                                                                                                                    |
-| No self-updating code (Play Store) | Core binaries bundled as .so in the APK; toolchains as on-demand asset packs via Play Store. The app downloads no executable code for itself on a Play install. User programs (compiled, or installed by pip or npm) run inside the sandbox through the system linker, and a program an extension brings with it is started by a loader the app ships; the app's server binds loopback only and takes a token, so there is no remote path to that execution. Sideload installs download toolchain ZIPs from GitHub Releases; `vscodroid pkg` is planned, not shipped |
+| No self-updating code (Play Store) | Core binaries bundled as .so in the APK; toolchains as on-demand asset packs via Play Store. The app downloads no executable code for itself on a Play install. User programs (compiled, or installed by pip or npm) run inside the sandbox through the system linker, and a program an extension brings with it is started by the musl loader the app ships or, when it is built for Android, by the system loader; the app's server binds loopback only and takes a token, so there is no remote path to that execution. The Google Antigravity extension's engine is the exception in kind: it listens on loopback with a token of its own that its page hands to any local client, so another app on the phone can use it. The app therefore holds back the extension's starts of what it keeps in `~/.gemini`, but the engine's version check, until the person turns on the machine setting `vscodroid.antigravity.runEngine`, which is off by default and is turned off again on a phone that restores it from a backup or a transfer (only what a start spells out is seen, so a program told what to run (including a `fork` given the loader as its `execPath`), a name a shell command builds, or a path that goes through a link and then back up with `..`, gets past it: no barrier against code in the extension host that sets out to run the engine); with it on, the engine's hub starts only with the arguments the extension builds (see the user guide). Sideload installs download toolchain ZIPs from GitHub Releases; `vscodroid pkg` is planned, not shipped |
 | Foreground Service notification      | The server runs under a foreground service; notification visibility follows Android's notification permission and system UI rules |
 
 ### 3.3 Extension Security
@@ -137,16 +143,26 @@ without the credential minted for that boot, which rides in the proxy URL.
 ### 3.5 Toolchain Delivery Security
 
 There are two delivery paths, chosen at runtime, and they have different integrity stories.
-`ToolchainManager` reads `getInstallSourceInfo().installingPackageName`: an install that came
-from `com.android.vending` or the legacy `com.google.android.feedback` installer uses Play Asset Delivery, and every other install (sideload, debug
-build, `adb install`) downloads the same toolchains over HTTPS from this project's GitHub
-Releases. Only the first is covered by Play's signing.
+`ToolchainManager` reads `getInstallSourceInfo().installingPackageName` (or
+`getInstallerPackageName` on Android 10): an install that came from `com.android.vending` or the
+legacy `com.google.android.feedback` installer uses Play Asset Delivery, and every other install
+(sideload, debug build, `adb install`) downloads the same toolchains over HTTPS from this
+project's GitHub Releases. Play Asset Delivery packs are signed with the same key as the base APK.
+On the sideload path, `ToolchainHttpDownloader` pins the release tag, verifies the downloaded ZIP
+against `toolchains.sha256`, and verifies a detached ECDSA P-256 (`SHA256withECDSA`) signature in
+`toolchains.sha256.sig` over the exact wire bytes of `toolchains.sha256` via
+`ToolchainManifestVerifier` whenever a release signing public key is embedded. Fail-closed
+signature enforcement activates unconditionally once `TOOLCHAIN_MANIFEST_PUBLIC_KEY_SPKI_BASE64`
+is populated and the matching `TOOLCHAIN_SIGNING_KEY_PEM` secret is configured for `release.yml`
+(generated offline via `scripts/sign-toolchain-manifest.sh --generate-key`); builds compiled
+without an embedded signing public key fall back to HTTPS-pinned SHA-256 verification.
 
 | Control             | Implementation                                                                 |
 | ------------------- | ------------------------------------------------------------------------------ |
 | Play delivery       | Toolchains delivered as on-demand asset packs: Ruby, Java 25, C/C++ and Codex, those four |
 | Code signing        | Asset packs signed with same key as base APK (Play Store enforced)             |
-| HTTPS delivery      | For non-Play installs, each ZIP is checked against the sha256 the release publishes in `toolchains.sha256` beside it, before anything is extracted. A ZIP the manifest does not name is refused rather than installed unverified |
+| HTTPS delivery      | For non-Play installs, each ZIP is checked against the sha256 the release publishes in `toolchains.sha256` beside it, before anything is extracted. Redirects stay on HTTPS and allowed GitHub release hosts, and a ZIP the manifest does not name is refused rather than installed unverified |
+| Manifest signing    | `ToolchainManifestVerifier` verifies a detached ECDSA P-256 (`SHA256withECDSA`) signature in `toolchains.sha256.sig` over the exact raw bytes of `toolchains.sha256`, failing closed with `ToolchainFailure.DIGEST` on missing, truncated, oversized, or invalid signatures once `TOOLCHAIN_MANIFEST_PUBLIC_KEY_SPKI_BASE64` is provisioned. `release.yml` signs, self-verifies, and checks key parity with the embedded SPKI when `TOOLCHAIN_SIGNING_KEY_PEM` is set; unprovisioned builds without an embedded key fall back to HTTPS-pinned SHA-256 verification |
 | User-initiated only | Toolchains only downloaded when user selects them in Language Picker or on the Toolchains screen |
 | App-private storage | Toolchains extracted to /data/data/com.vscodroid/, inaccessible to other apps  |
 | Sideload integrity  | GitHub Releases APKs include SHA256 checksums for verification                 |
@@ -176,7 +192,7 @@ to: patch 0005 disables the service worker upstream uses to scope each webview t
 | `https://<uuid>.vscode-cdn.net`         | Extension webview documents, answered locally by the interception           |
 | `https://<scheme>+.vscode-resource.vscode-cdn.net` | Subresources of those documents, read off the filesystem         |
 
-Native responses on the workbench origin require `EditorGateway` to own the client's expected port. Every request the app intercepts on that origin, the secret storage key and translated interface bundles included, is refused with HTTP 503 when that ownership check fails. This check depends on the retained listener, so an unavailable editor backend does not let a different process inherit that origin. The gateway itself answers HTTP 503 to every connection while no editor backend is selected and to any connection beyond 32 open at once, and it closes a connection that makes no progress for two minutes.
+Native responses on the workbench origin require `EditorGateway` to own the client's expected port. Every request the app intercepts on that origin, the secret storage key and translated interface bundles included, is refused with HTTP 503 when that ownership check fails. This check depends on the retained listener, so an unavailable editor backend does not let a different process inherit that origin. The gateway itself answers HTTP 503 to every connection while no editor backend is selected, and to a new connection when all 32 it relays are the app's own (with every slot in use, a new client otherwise takes the place of the oldest connection that another process opened), and it closes a connection whose client has sent nothing 10 seconds after it was admitted, or that makes no progress for two minutes.
 
 - **Two arms answer ahead of all of this, and both are on our own origin.** A request to
   `http://127.0.0.1:<port>/_nls/<commit>/<version>/<locale>/nls.messages.js` is answered out of
@@ -247,11 +263,15 @@ Native responses on the workbench origin require `EditorGateway` to own the clie
   `parentOrigin` and pass untouched.
 - **The web extension host is same-origin with the workbench.** `product.json` carries no
   `webEndpointUrlTemplate`, and without one the workbench starts that host in a same-origin iframe
-  and says so in the console. The consequence is the `BroadcastChannel` relay that lets a web
-  extension reach `AndroidBridge`: the channel is scoped by origin, so every installed web extension
-  shares it, and the per-session token is no barrier there because it is read from
-  `window.__vscodroid` on that same origin. `MainActivity.injectBridgeRelay` carries the per-command
-  reasoning for what that makes acceptable, and which commands were narrowed because of it.
+  and says so in the console. Browser extensions themselves execute inside a Dedicated Web Worker
+  (which has no `window` or DOM access and cannot directly read `window.__vscodroid.authToken` or
+  call `AndroidBridge`), but because the worker shares the workbench origin it can open the
+  `vscodroid-bridge` `BroadcastChannel`. The page-side relay automatically attaches
+  `window.__vscodroid.authToken` when forwarding messages posted to that channel and broadcasts
+  replies back to every listener sharing the channel, so the per-session token does not separate
+  installed web extensions from one another. `MainActivity.injectBridgeRelay` carries the
+  per-command reasoning for what that makes acceptable, and which commands were narrowed because of
+  it.
 
 ---
 
@@ -314,9 +334,13 @@ Two locations, and the difference matters to a user rather than only to a reader
 | Settings, secrets, the server tree, bundled runtimes, installed toolchains, and the mirrors of folders opened through SAF | App-private internal storage, `/data/data/com.vscodroid/`. No other app can read it |
 | The default workspace, `projects/`                                  | Internal storage, `filesDir/projects`, on a new install. An install that already has `getExternalFilesDir(null)/projects` keeps it (`Environment.getProjectsDir`): shared storage cannot hold a symbolic link, which is what broke `npm install` there, but moving an existing install's files behind the user's back is not a fix |
 
-Android 11 closed `Android/data` to other apps and to the system Files app, and `minSdk` here is 30,
-which is that release, so an install still on the shared-storage location is not sharing in the pre-Android-11 sense. What
-survives there is MTP over USB and a few OEM file managers, which is enough that such a user can lose
+Android 11 closed `Android/data` to other apps and to the system Files app, so from that release an
+install still on the shared-storage location is not sharing in the pre-Android-11 sense. Android 10, the
+oldest release supported, did not close it: any app holding the storage permission can create and write
+that directory. No install on Android 10 can have a workspace there, since the app did not install on it
+while that was the default, so on Android 10 the location is never used, whatever is found in it
+(`Environment.projectsDirFor`). What
+survives there from Android 11 is MTP over USB and a few OEM file managers, which is enough that such a user can lose
 the projects tree from outside the app, and enough that "app-private" is the wrong word for that
 location. Clear Data wipes both.
 
@@ -333,6 +357,9 @@ location. Clear Data wipes both.
 | App ↔ GitHub                      | HTTPS or SSH     | TLS 1.2+ or SSH                                   |
 | Extension host ↔ GitHub Copilot   | HTTPS            | Prompts and attached source, after a GitHub sign-in |
 | App ↔ Play Store (Asset Delivery) | HTTPS            | Managed by Play Store                             |
+| Antigravity panel ↔ relay in the server | HTTP and WebSocket (127.0.0.1, the port the extension chose) | Only while `vscodroid.antigravity.runEngine` is on; refuses a Host that is not its own and checks no token, so any app on the phone can connect; 32 connections at most |
+| Relay ↔ Antigravity engine        | HTTP and WebSocket (127.0.0.1, a port of the engine's own) | The engine's port answers any app on the phone too, and its page hands out the key its calls need |
+| Antigravity engine ↔ its services | HTTPS            | What its extension's own privacy policy covers     |
 | Built-in language features ↔ Schema and package registries | HTTPS | `json.schemastore.org`, the other schema hosts in `json.schemaDownload.trustedDomains`, and `registry.npmjs.org` when editing JSON, `package.json`, or JS/TS files; see `docs/PRIVACY_POLICY.md` |
 
 ---
@@ -364,7 +391,7 @@ If a malicious extension is reported:
 | WebView CSP headers                    | Chrome DevTools Network tab                                        | Every release |
 | APK signature verification             | `apksigner verify`                                                 | Every release |
 | Dependency vulnerability scan          | `npm audit`, `safety check` (Python)                               | Weekly        |
-| Binary provenance                      | Checked where a binary enters the tree, not where it ships, and by three different anchors. Termux and Alpine packages resolve through their own signature chains (`scripts/verify-termux-index.sh`). The Node tarball, its headers and the fetched VSIXes are pinned to a sha256 written in the fetching script, as are the `node-pty`, `@parcel/watcher`, `@vscode/sqlite3` and `zeromq` sources `scripts/build-native-addons.sh` compiles, each with `node-addon-api` pinned to an exact version and a sha256, fetched with `npm pack` like the addons. The libzmq that `zeromq` links is a GitHub source archive at a fixed revision, pinned by sha256 in the same script. The Code - OSS server tarball is checked against the digest its GitHub Release carries, which `fetch-vscode-oss.sh` refuses to proceed without; that anchors it to the release rather than to this repository. The Gradle distribution is pinned by the `distributionSha256Sum` in `gradle-wrapper.properties`, which the wrapper checks before unpacking, and `lint.yml` refuses a tree whose wrapper carries none. The wheels pip is pointed at are not in the APK but are served from this project's own release: `wheelhouse.json` pins each one by sha256: Termux User Repository wheels, and Termux's `python-psutil` package, which `scripts/build-wheelhouse.py` checks against Termux's signed index before repacking it. The script runs every shared object through `verify-android-elf.py`, and the find-links page carries each digest, which pip enforces | Every download |
+| Binary provenance                      | Checked where a binary enters the tree, not where it ships, and by three different anchors. Termux and Alpine packages resolve through their own signature chains (`scripts/verify-termux-index.sh`). The Node tarball, its headers and the fetched VSIXes are pinned to a sha256 written in the fetching script, as are the `node-pty`, `@parcel/watcher`, `@vscode/sqlite3` and `zeromq` sources `scripts/build-native-addons.sh` compiles, each with `node-addon-api` pinned to an exact version and a sha256, fetched with `npm pack` like the addons. The libzmq that `zeromq` links is a GitHub source archive at a fixed revision, pinned by sha256 in the same script. The Code - OSS server tarball is checked against the digest its GitHub Release carries, which `fetch-vscode-oss.sh` refuses to proceed without; that anchors it to the release rather than to this repository. The Gradle distribution is pinned by the `distributionSha256Sum` in `gradle-wrapper.properties`, which the wrapper checks before unpacking, and `lint.yml` refuses a tree whose wrapper carries none. The wheels pip is pointed at are not in the APK but are served from this project's own release: `wheelhouse.json` pins each one by sha256: Termux User Repository wheels, Termux's `python-psutil` and `python-cryptography` packages, which `scripts/build-wheelhouse.py` checks against Termux's signed index before repacking them, and the one wheel built here, cffi, which `scripts/build-cffi-wheel.py` compiles from a PyPI source distribution and two Termux packages, each pinned by sha256 (`built-from` in `wheelhouse.json`). The script runs every shared object through `verify-android-elf.py`, and the find-links page carries each digest, which pip enforces | Every download |
 | Bundled ELF integrity                  | `scripts/verify-android-elf.py` checks 16 KB page alignment and refuses any `DT_NEEDED` that Bionic does not provide and this app does not bundle. Each download script runs it on what it fetches; at packaging the Gradle sweep covers every binary in `jniLibs/arm64-v8a` and prints how many it checked, and the ~53 libraries under `assets/usr/lib` are read only as resolution sources there, having been checked when they were written. Most are downloaded. Two scripts build the rest and run the same check on each file they write: `scripts/build-glibc-shim.sh` writes `libglibc-shim.so` and ten stubs named after glibc's libraries (`libc.so.6` among them), and `scripts/build-termux-exec.sh` writes the exec interceptor `libtermux-exec.so` | Download or build, and packaging for `jniLibs` |
 | Storage permission scope               | Attempt to read/write outside app directory                        | Every release |
 | AndroidBridge token enforcement        | Call bridge methods with a wrong or absent token, verify rejected  | Every release |

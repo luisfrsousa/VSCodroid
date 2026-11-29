@@ -13,6 +13,7 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.SecureDirectoryStream
 import java.nio.file.attribute.BasicFileAttributeView
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import android.annotation.SuppressLint
 
@@ -41,40 +42,56 @@ object StorageManager {
     fun getStorageBreakdown(context: Context): JSONObject {
         val filesDir = context.filesDir
         val cacheDir = context.cacheDir
+        val projectsDir = File(Environment.getProjectsDir(context))
+        val filesPrefix = filesDir.absolutePath + File.separator
+        val outsideFilesDir = !projectsDir.absolutePath.startsWith(filesPrefix)
+        val projectsRel = if (!outsideFilesDir) {
+            projectsDir.absolutePath
+                .removePrefix(filesPrefix)
+                .replace(File.separatorChar, '/')
+                .trimEnd('/')
+        } else {
+            null
+        }
+
+        // Map each tracked subtree under filesDir to its JSON key so one traversal produces
+        // both the per-category sizes and the overall filesDir total without re-walking subtrees.
+        // data/User rather than data/: logs are counted separately in data/logs.
+        val filesBuckets = LinkedHashMap<String, MutableList<String>>()
+        fun addFileBucket(relativePath: String, key: String) {
+            filesBuckets.getOrPut(relativePath) { ArrayList(1) }.add(key)
+        }
+        addFileBucket("server", "vscode_server")
+        addFileBucket("home/.vscodroid/extensions", "extensions")
+        addFileBucket("home/.vscodroid/data/User", "user_data")
+        addFileBucket("home/.vscodroid/data/logs", "logs")
+        addFileBucket("usr", "tools")
+        addFileBucket("saf-mirrors", "saf_mirrors")
+        if (!projectsRel.isNullOrEmpty()) {
+            addFileBucket(projectsRel, "projects")
+        }
+
+        val filesTotals = walkSizes(filesDir, filesBuckets)
+        val cacheBuckets = CLEARABLE_CACHE_DIRS.associateWith { listOf("cache") }
+        val cacheTotals = walkSizes(cacheDir, cacheBuckets)
+        val projectsBytes = when {
+            outsideFilesDir -> dirSize(projectsDir)
+            projectsRel.isNullOrEmpty() -> filesTotals.total
+            else -> filesTotals.buckets["projects"] ?: 0L
+        }
 
         return JSONObject().apply {
-            put("vscode_server", dirSize(File(filesDir, "server")))
-            put("extensions", dirSize(File(filesDir, "home/.vscodroid/extensions")))
-            // data/User, not the sibling User/: the server keeps globalStorage,
-            // History and workspaceStorage there. The directory this used to
-            // measure was this app's own and is now empty. Logs are counted
-            // separately below and live in data/logs, so this stays on data/User
-            // rather than data/ to avoid counting them twice.
-            put("user_data", dirSize(File(filesDir, "home/.vscodroid/data/User")))
-            put("logs", dirSize(File(filesDir, "home/.vscodroid/data/logs")))
-            put("tools", dirSize(File(filesDir, "usr")))
-            put("saf_mirrors", dirSize(File(filesDir, "saf-mirrors")))
-            // The user's own work, routinely the largest thing here and until now
-            // in no row. An install that keeps it under filesDir had it inside
-            // `total` with nothing to say so, so the rows did not add up to the
-            // figure above them; an install from a release that put it on shared
-            // storage had it in neither, so `total` disagreed with Android's own
-            // app-info screen by the size of the workspace. Environment decides
-            // which of the two this install uses, and nothing here second-guesses
-            // it.
-            val projectsDir = File(Environment.getProjectsDir(context))
-            val projectsBytes = dirSize(projectsDir)
+            put("vscode_server", filesTotals.buckets["vscode_server"] ?: 0L)
+            put("extensions", filesTotals.buckets["extensions"] ?: 0L)
+            put("user_data", filesTotals.buckets["user_data"] ?: 0L)
+            put("logs", filesTotals.buckets["logs"] ?: 0L)
+            put("tools", filesTotals.buckets["tools"] ?: 0L)
+            put("saf_mirrors", filesTotals.buckets["saf_mirrors"] ?: 0L)
             put("projects", projectsBytes)
-            put("cache", CLEARABLE_CACHE_DIRS.sumOf { dirSize(File(cacheDir, it)) })
-            // The whole cache directory, unlike the row above it: this is the disk
-            // the app occupies rather than a figure anyone is offered a button for.
-            // The workspace is added only when it lies outside the two walks, or a
-            // fresh install would be charged for it twice.
-            val outsideFilesDir =
-                !projectsDir.absolutePath.startsWith(filesDir.absolutePath + File.separator)
+            put("cache", cacheTotals.buckets["cache"] ?: 0L)
             put(
                 "total",
-                dirSize(filesDir) + dirSize(cacheDir) + if (outsideFilesDir) projectsBytes else 0L,
+                filesTotals.total + cacheTotals.total + if (outsideFilesDir) projectsBytes else 0L,
             )
             // Which of the keys above the clear action can reach. Sent rather
             // than duplicated on the JavaScript side: the two live in different
@@ -150,9 +167,12 @@ object StorageManager {
         // fsync), which raises out of the import rather than recompiling.
         freed += deleteRecursive(File(context.cacheDir, "pycache"), context.filesDir.parentFile)
 
-        // tmp dir
+        // tmp dir. It is the running server's TMPDIR, where the editor and the terminals keep the
+        // sockets the git extension's credential prompts and the `vscodroid` command connect to, and
+        // tmux its own: a socket's path unlinked is a socket nothing can reach again until the process
+        // that made it restarts, so sockets stay. They hold no bytes, and the files around them go.
         val tmpDir = File(context.cacheDir, "tmp")
-        freed += deleteRecursive(tmpDir, context.filesDir.parentFile)
+        freed += deleteRecursive(tmpDir, context.filesDir.parentFile, keepSockets = true)
         tmpDir.mkdirs() // recreate (needed at runtime)
 
         // Crash logs
@@ -237,9 +257,9 @@ object StorageManager {
      * The other order has a window: a download starting in between would have its
      * directory in the listing and its name in neither set.
      *
-     * `ToolchainManager` also sweeps these on every launch, but only once they are a
-     * day old, deliberately: nothing there can tell a stalled download from a
-     * finished one. This is the user asking, so it takes everything it safely can.
+     * `ToolchainManager` also keeps active packs when it sweeps on launch, but
+     * waits until an unused directory is a day old. This is the user asking, so
+     * it takes everything it safely can.
      */
     private fun clearAbandonedToolchainDownloads(context: Context): Long {
         val root = File(context.cacheDir, "toolchain-download")
@@ -287,27 +307,163 @@ object StorageManager {
      * and the rule below is what keeps a link's target from being charged to a
      * directory that does not hold it.
      */
-    internal fun dirSize(dir: File): Long {
-        if (!dir.exists()) return 0
-        var size = 0L
-        val stack = ArrayDeque<File>()
-        stack.addLast(dir)
-        while (stack.isNotEmpty()) {
-            val f = stack.removeLast()
-            // A link contributes nothing and is not descended into: its target's bytes
-            // are not in the directory being measured. usr/ is where this shows: every
-            // launch relinks the tools into nativeLibraryDir, git-core alone is 146
-            // links to one libgit.so, and counting each target charged "tools" with
-            // several hundred MB of APK payload that does not sit in filesDir at all,
-            // several times its real size, and put the same figure into "total".
-            if (isLink(f)) continue
-            if (f.isFile) {
-                size += f.length()
-            } else if (f.isDirectory) {
-                f.listFiles()?.forEach { stack.addLast(it) }
+    internal fun dirSize(dir: File): Long = walkSizes(dir, emptyMap()).total
+
+    private class WalkTotals(val total: Long, val buckets: Map<String, Long>)
+
+    /**
+     * Walks [root] once without following symbolic links, summing regular-file bytes into
+     * [WalkTotals.total] and into every matching bucket declared in [bucketRoots].
+     *
+     * Uses [SecureDirectoryStream] when the filesystem provides it so subdirectory traversal
+     * stays anchored to open directory descriptors without following symlinks, and falls back
+     * to single-pass [Files.newDirectoryStream] + [NOFOLLOW_LINKS] attribute reads on hosts
+     * without [SecureDirectoryStream].
+     */
+    private fun walkSizes(root: File, bucketRoots: Map<String, List<String>>): WalkTotals {
+        val rootPath = root.toPath()
+        val rootAttrs = try {
+            Files.readAttributes(rootPath, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        } catch (_: Exception) {
+            return WalkTotals(0L, emptyMap())
+        }
+        // A link contributes nothing and is not descended into: its target's bytes
+        // are not in the directory being measured (e.g. usr/bin symlinks into nativeLibraryDir).
+        if (rootAttrs.isSymbolicLink) return WalkTotals(0L, emptyMap())
+        if (rootAttrs.isRegularFile) return WalkTotals(rootAttrs.size(), emptyMap())
+        if (!rootAttrs.isDirectory) return WalkTotals(0L, emptyMap())
+
+        val ancestorPaths = buildSet {
+            for (path in bucketRoots.keys) {
+                var slash = path.indexOf('/')
+                while (slash >= 0) {
+                    add(path.substring(0, slash))
+                    slash = path.indexOf('/', slash + 1)
+                }
             }
         }
-        return size
+        val bucketTotals = HashMap<String, Long>()
+        var total = 0L
+
+        fun recordSize(size: Long, buckets: List<String>) {
+            total += size
+            for (bucket in buckets) {
+                bucketTotals[bucket] = (bucketTotals[bucket] ?: 0L) + size
+            }
+        }
+
+        fun resolveBuckets(
+            parentRel: String?,
+            parentBuckets: List<String>,
+            childName: String,
+        ): Pair<String?, List<String>> {
+            if (parentRel == null) return null to parentBuckets
+            val childRel = if (parentRel.isEmpty()) childName else "$parentRel/$childName"
+            val matched = bucketRoots[childRel]
+            val buckets = if (matched != null) parentBuckets + matched else parentBuckets
+            val nextRel = if (childRel in ancestorPaths) childRel else null
+            return nextRel to buckets
+        }
+
+        val rootStream = try {
+            Files.newDirectoryStream(rootPath)
+        } catch (_: Exception) {
+            return WalkTotals(0L, emptyMap())
+        }
+
+        if (rootStream is SecureDirectoryStream<Path>) {
+            class Frame(
+                val stream: SecureDirectoryStream<Path>,
+                val entries: Iterator<Path>,
+                val relPath: String?,
+                val buckets: List<String>,
+            )
+            val stack = ArrayDeque<Frame>()
+            try {
+                stack.addLast(Frame(rootStream, rootStream.iterator(), "", emptyList()))
+                while (stack.isNotEmpty()) {
+                    val frame = stack.last()
+                    val entry = try {
+                        if (frame.entries.hasNext()) frame.entries.next() else null
+                    } catch (_: DirectoryIteratorException) {
+                        null
+                    }
+                    if (entry == null) {
+                        runCatching { frame.stream.close() }
+                        stack.removeLast()
+                        continue
+                    }
+                    val childName = entry.fileName ?: continue
+                    val attrs = try {
+                        frame.stream.getFileAttributeView(
+                            childName, BasicFileAttributeView::class.java, NOFOLLOW_LINKS,
+                        )?.readAttributes()
+                    } catch (_: Exception) {
+                        null
+                    } ?: continue
+                    if (attrs.isSymbolicLink) continue
+                    val (nextRel, childBuckets) = resolveBuckets(
+                        frame.relPath, frame.buckets, childName.toString(),
+                    )
+                    if (attrs.isRegularFile) {
+                        recordSize(attrs.size(), childBuckets)
+                    } else if (attrs.isDirectory) {
+                        val sub = try {
+                            frame.stream.newDirectoryStream(childName, NOFOLLOW_LINKS)
+                        } catch (_: Exception) {
+                            null
+                        } ?: continue
+                        stack.addLast(Frame(sub, sub.iterator(), nextRel, childBuckets))
+                    }
+                }
+            } finally {
+                while (stack.isNotEmpty()) {
+                    runCatching { stack.removeLast().stream.close() }
+                }
+            }
+        } else {
+            class FallbackDir(
+                val path: Path,
+                val relPath: String?,
+                val buckets: List<String>,
+            )
+            val stack = ArrayDeque<FallbackDir>()
+            fun drainStream(stream: DirectoryStream<Path>, relPath: String?, buckets: List<String>) {
+                stream.use { dir ->
+                    try {
+                        for (child in dir) {
+                            val childName = child.fileName?.toString() ?: continue
+                            val attrs = try {
+                                Files.readAttributes(child, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                            } catch (_: Exception) {
+                                continue
+                            }
+                            if (attrs.isSymbolicLink) continue
+                            val (nextRel, childBuckets) = resolveBuckets(relPath, buckets, childName)
+                            if (attrs.isRegularFile) {
+                                recordSize(attrs.size(), childBuckets)
+                            } else if (attrs.isDirectory) {
+                                stack.addLast(FallbackDir(child, nextRel, childBuckets))
+                            }
+                        }
+                    } catch (_: DirectoryIteratorException) {
+                        // Keep the bytes already summed if enumeration stops mid-directory.
+                    }
+                }
+            }
+            drainStream(rootStream, "", emptyList())
+            while (stack.isNotEmpty()) {
+                val next = stack.removeLast()
+                val stream = try {
+                    Files.newDirectoryStream(next.path)
+                } catch (_: Exception) {
+                    continue
+                }
+                drainStream(stream, next.relPath, next.buckets)
+            }
+        }
+
+        return WalkTotals(total, bucketTotals)
     }
 
     /** Unlinks one entry without descending into directories or following parent links. */
@@ -324,7 +480,10 @@ object StorageManager {
         val parents = mutableListOf<DirectoryStream<Path>>()
         return try {
             val opened = Files.newDirectoryStream(canonicalRoot).also { parents.add(it) }
-            val anchored = opened as? SecureDirectoryStream<Path> ?: return false
+            val anchored = opened as? SecureDirectoryStream<Path> ?: run {
+                Logger.w(TAG, "Cleanup skipped: secure directory operations are unavailable")
+                return false
+            }
             var parent = anchored
             for (i in 0 until relative.nameCount - 1) {
                 parent = parent.newDirectoryStream(relative.getName(i), NOFOLLOW_LINKS)
@@ -358,7 +517,7 @@ object StorageManager {
      * link-aware rule below is what stands between a forced removal and a directory
      * somewhere else on the device.
      */
-    internal fun deleteRecursive(dir: File, appRoot: File?): Long {
+    internal fun deleteRecursive(dir: File, appRoot: File?, keepSockets: Boolean = false): Long {
         // Context supplies the app data root; Android owns its parent and prevents its replacement.
         val root = appRoot?.toPath()?.toAbsolutePath()?.normalize() ?: return 0
         val canonicalRoot = try { appRoot.canonicalFile.toPath() } catch (_: IOException) { return 0 }
@@ -400,7 +559,9 @@ object StorageManager {
                             item.entries = directory.iterator()
                             continue
                         }
-                        if (attrs != null) {
+                        // A socket (or any entry that is neither a file, a directory nor a link) is left when
+                        // asked, and the directory around it then stays, as one with anything left in it does.
+                        if (attrs != null && !(keepSockets && attrs.isOther)) {
                             item.parent.deleteFile(item.name)
                             if (attrs.isRegularFile) freed += attrs.size()
                         }
@@ -420,7 +581,10 @@ object StorageManager {
         return try {
             val opened = Files.newDirectoryStream(canonicalRoot).also { parents.add(it) }
             // A pathname fallback would follow a directory replaced during cleanup.
-            val anchored = opened as? SecureDirectoryStream<Path> ?: return 0
+            val anchored = opened as? SecureDirectoryStream<Path> ?: run {
+                Logger.w(TAG, "Cleanup skipped: secure directory operations are unavailable")
+                return 0
+            }
             var parent = anchored
             for (i in 0 until relative.nameCount - 1) {
                 parent = parent.newDirectoryStream(relative.getName(i), NOFOLLOW_LINKS)
@@ -435,35 +599,27 @@ object StorageManager {
     }
 
     /**
-     * Whether [f] is a symbolic link, asked without following it.
+     * [bytes] as a person reads it in [locale]: that language's decimal separator
+     * and its unit symbols, for the languages this app has screens in. Every caller
+     * that puts the figure in a sentence passes the locale of the screen it is
+     * shown on; the default, [Locale.US], is the English figure, which log lines
+     * write and which English screens and every untranslated language get too,
+     * because a phone in a language the app has no screens for reads the English
+     * sentences, and `1,0 GB` inside one is half of one convention and half of
+     * another.
      *
-     * `isFile`, `isDirectory`, `length` and `listFiles` all resolve the target, so every
-     * one of them answers for something that may sit outside the directory being
-     * measured or cleared. A path this cannot answer for counts as a link: measuring
-     * then skips it and clearing then unlinks rather than descends, which is the
-     * direction to be wrong in.
-     */
-    private fun isLink(f: File): Boolean = try {
-        Files.isSymbolicLink(f.toPath())
-    } catch (e: Exception) {
-        true
-    }
-
-    /**
-     * The separator is pinned to [Locale.US] because the unit beside it is not
-     * localized: `KB`, `MB` and `GB` are written here in Kotlin rather than in
-     * `res/`, so they stay English on a device whose screens are translated, and
-     * letting the number follow the device locale renders `1,0 GB`, half of one
-     * convention and half of another, on every device whose region uses a comma.
-     * The module has shipped translated resources since the languages were
-     * added; these two literals are what has not moved with them. It also made the same code print
-     * two different strings on two JDKs, because the CLDR data behind a region
-     * moves between releases.
+     * Only French and Russian write the units differently ([SIZE_UNITS]), as their
+     * own storage screens do, and each language's symbol for a megabyte is the one
+     * its `error_storage_full` already asks the user to free, which
+     * `LocaleCoverageTest` holds it to. `%.1f` writes no grouping separator, the
+     * part of a locale's number style that has moved between CLDR releases (French
+     * went from a no-break space to a narrow one), so the same call prints the same
+     * string on every JDK and Android release.
      *
      * The divisor is decimal, and this is the one place that decides it for the
      * whole app: every size a user reads on a native screen comes through here.
      * `android.text.format.Formatter.formatFileSize` has been SI since API 26 and
-     * this module's `minSdk` is 30, so Settings > Storage, the Files app and the
+     * this module's `minSdk` is 29, so Settings > Storage, the Files app and the
      * Play listing are decimal on every device this ships to, and those are the
      * figures a user checks ours against. `FirstRunSetup.storageToFreeMb` already
      * answers in the same unit, for the same reason: it asks the user to free an
@@ -475,12 +631,33 @@ object StorageManager {
      * `ProcessManager.heapCeilingForDevice`, `CrashReporter` and the
      * `vscodroid.server.heapCeilingMb` setting keep their 1,048,576 divisors.
      */
-    fun formatSize(bytes: Long): String {
+    fun formatSize(bytes: Long, locale: Locale = Locale.US): String {
+        val units = SIZE_UNITS[locale.language]
+        val numbers = if (units == null) Locale.US else locale
+        val (byte, kilo, mega, giga) = units ?: ENGLISH_UNITS
         return when {
-            bytes >= 1_000_000_000 -> "%.1f GB".format(Locale.US, bytes / 1_000_000_000.0)
-            bytes >= 1_000_000 -> "%.1f MB".format(Locale.US, bytes / 1_000_000.0)
-            bytes >= 1_000 -> "%.1f KB".format(Locale.US, bytes / 1_000.0)
-            else -> "$bytes B"
+            bytes >= 1_000_000_000 -> "%.1f %s".format(numbers, bytes / 1_000_000_000.0, giga)
+            bytes >= 1_000_000 -> "%.1f %s".format(numbers, bytes / 1_000_000.0, mega)
+            bytes >= 1_000 -> "%.1f %s".format(numbers, bytes / 1_000.0, kilo)
+            else -> "$bytes $byte"
         }
     }
+
+    private val ENGLISH_UNITS = listOf("B", "KB", "MB", "GB")
+
+    /**
+     * Byte, kilobyte, megabyte and gigabyte for each translated language, keyed by
+     * language code. A language added to `res/` needs an entry here, or its sizes
+     * stay in the English figure; `LocaleCoverageTest` catches the omission for a
+     * language that writes a decimal comma or units of its own.
+     * English has none on purpose: English screens keep the figure they always
+     * printed, rather than `2,5 GB` on a phone set to English in a region that
+     * writes a decimal comma.
+     */
+    private val SIZE_UNITS: Map<String, List<String>> =
+        listOf("cs", "de", "es", "it", "ja", "ko", "pl", "pt", "tr", "zh").associateWith { ENGLISH_UNITS } +
+            mapOf(
+                "fr" to listOf("o", "ko", "Mo", "Go"),
+                "ru" to listOf("Б", "кБ", "МБ", "ГБ"),
+            )
 }

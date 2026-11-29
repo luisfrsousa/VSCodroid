@@ -1,5 +1,6 @@
 package com.vscodroid
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -8,6 +9,7 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.play.core.assetpacks.model.AssetPackStatus
+import com.vscodroid.setup.FirstRunSetup
 import com.vscodroid.setup.ToolchainManager
 import com.vscodroid.setup.ToolchainDownloadProgress
 import com.vscodroid.util.drawBehindSystemBars
@@ -19,6 +21,7 @@ import com.vscodroid.setup.ToolchainPickerAdapter
 import com.vscodroid.setup.ToolchainRegistry
 import com.vscodroid.util.Logger
 import android.widget.Toast
+import com.vscodroid.util.AppNotices
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -192,7 +195,7 @@ class ToolchainActivity : AppCompatActivity() {
                 }
                 ToolchainAction.CANCEL -> {
                     val transferId = ToolchainManager.downloadProgress()[packName]?.transferId
-                    toolchainManager.cancel(packName)
+                    val reportFollows = toolchainManager.cancel(packName)
                     // Dropped here as well as on the report the download now
                     // makes, because the two answer different moments. This one
                     // is immediate: an `onStop` between the tap and the download
@@ -219,7 +222,17 @@ class ToolchainActivity : AppCompatActivity() {
                     // Remove button until the screen was reopened. CANCELED
                     // carries no such meaning, so the card falls back to what the
                     // install record says.
-                    adapter.updateState(packName, AssetPackStatus.CANCELED, 0, transferId)
+                    //
+                    // Drawn now only when no end is to be reported. A download Play
+                    // stopped reports CANCELED later, and that report ends the
+                    // manager's request for the pack by name, so an Install tapped
+                    // before it would have its request ended and the pack taken off
+                    // `outstanding` while the new download ran; a cancelled HTTP
+                    // transfer holds the pack until it stops, so an Install tapped
+                    // before that is refused. The card offers nothing until the end
+                    // draws it, in the states setCancelling names.
+                    val waiting = reportFollows && adapter.setCancelling(packName, transferId)
+                    if (!waiting) adapter.updateState(packName, AssetPackStatus.CANCELED, 0, transferId)
                 }
             }
         }
@@ -316,7 +329,7 @@ class ToolchainActivity : AppCompatActivity() {
         // status, not an explanation, and the explanation is the part
         // that tells the user whether to free space or move to wifi.
         if (why != null) {
-            Toast.makeText(this, getString(why.message), Toast.LENGTH_LONG).show()
+            AppNotices.showNotice(this, getString(why.message), Toast.LENGTH_LONG)
         }
         // A decline reports UNKNOWN, and without this the screen answers a
         // tap with nothing at all. The card cannot say it either: the pack
@@ -328,9 +341,9 @@ class ToolchainActivity : AppCompatActivity() {
         // [shouldSayAlreadyInstalling] carries how a decline reaches a screen
         // that asked for nothing, and what is left wrong when it does.
         if (shouldSayAlreadyInstalling(status, why, asked)) {
-            Toast.makeText(
+            AppNotices.showNotice(
                 this, getString(R.string.toolchain_already_installing), Toast.LENGTH_SHORT
-            ).show()
+            )
         }
         if (status == AssetPackStatus.REQUIRES_USER_CONFIRMATION) {
             askForCellularConfirmation()
@@ -353,9 +366,33 @@ class ToolchainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Sends the person to the splash screen when an install is asked for before this build's setup
+     * has finished. The install itself is not carried over: they are told to wait for setup and
+     * install again, because setup ends by opening the editor and nothing here would still be waiting.
+     * The splash screen says so, being the one in front: said from here, a text too long for a toast
+     * at the person's font size became a dialog on this screen, under the splash.
+     *
+     * The launcher shortcut an earlier version published survives an update, and an update runs
+     * setup again, which unpacks `usr/`. Installing a toolchain from here in that minute writes into
+     * `usr/` under the unpacking, and each of the two counts on storage the other is about to take.
+     * The screen itself still opens, and Remove still works: a setup refused for lack of space waits
+     * on its error screen with setup not done, and removing a toolchain here is how the space is
+     * freed. This screen stays under the splash screen, so Back from that refusal returns to it.
+     */
+    private fun handOffToSetup(): Boolean {
+        if (!FirstRunSetup(this).isFirstRun()) return false
+        Logger.w(tag, "Install asked for before setup had run; handing it to the splash screen")
+        startActivity(Intent(this, SplashActivity::class.java).setAction(ACTION_INSTALL_WAITS_FOR_SETUP))
+        return true
+    }
+
     override fun onStart() {
         super.onStart()
         toolchainManager.registerListener()
+        // A cancel's end that this screen did not hear holds its card no longer than this: Play and
+        // the process are asked again below.
+        adapter.endCancelWaits()
         // Refresh installed state on resume (user may have installed from terminal)
         adapter.setInstalled(
             toolchainManager.getInstalledToolchains(), toolchainManager.installedLabels(),
@@ -435,6 +472,7 @@ class ToolchainActivity : AppCompatActivity() {
             confirmationDeferred = false
             askForCellularConfirmation()
         }
+        AppNotices.flush(this)
     }
 
     override fun onStop() {
@@ -470,6 +508,7 @@ class ToolchainActivity : AppCompatActivity() {
         // only when the user taps Remove again.
         removeDialog?.dismiss()
         retryDialog?.dismiss()
+        AppNotices.drop(this, carry = true)
         super.onDestroy()
     }
 
@@ -495,6 +534,7 @@ class ToolchainActivity : AppCompatActivity() {
     }
 
     private fun requestInstall(packName: String) {
+        if (handOffToSetup()) return
         // A synchronous failure must be able to settle this request immediately.
         outstanding.add(packName)
         toolchainManager.install(packName)

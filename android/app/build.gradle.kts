@@ -1,4 +1,9 @@
 import java.util.Properties
+import javax.inject.Inject
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.provider.ListProperty
 
 plugins {
     alias(libs.plugins.android.application)
@@ -8,7 +13,10 @@ plugins {
 val signingProps = Properties()
 rootProject.file("signing.properties").takeIf { it.exists() }?.inputStream()?.use { signingProps.load(it) }
 fun signingProp(key: String, envVar: String, fallback: String = "") =
-    signingProps.getProperty(key) ?: System.getenv(envVar) ?: fallback
+    signingProps.getProperty(key) ?: providers.environmentVariable(envVar).orNull ?: fallback
+
+val androidDir = rootProject.projectDir
+val appJniLibsDir = file("src/main/jniLibs/arm64-v8a")
 
 // The attribution documents, copied into the APK so a person holding the
 // binaries can read the notices that have to travel with them.
@@ -52,60 +60,72 @@ fun signingProp(key: String, envVar: String, fallback: String = "") =
 // treat that as the order of magnitude rather than as a figure to check against.
 //
 // They are read out of the APK by MainActivity's licences dialog and never
-// extracted, which is why they are a separate assets source directory: it keeps
+// extracted, which is why they are a generated assets source directory: it keeps
 // them out of the src/main/assets sum that sizes first-run extraction.
 //
-// Sync rather than Copy, because the app opens these by basename and a Copy
-// leaves behind whatever the last run wrote. Measured: with COPYING.GPLv3
-// removed from the tree, the Copy ran, succeeded, and left the previous run's
-// COPYING.GPLv3 in the output directory, where the next incremental APK
-// packaged it. A licence text still shipping under a name the repository no
-// longer has is the stale copy this task exists to avoid, arriving by the back
-// door. Only this task writes that directory, so deleting what it did not write
-// costs nothing.
-val bundleNotices = tasks.register<Sync>("bundleNotices") {
-    group = "build"
-    description = "Copies the attribution and licence documents into the APK's assets."
+// Sync via FileSystemOperations rather than Copy, because the app opens these
+// by basename and a Copy leaves behind whatever the last run wrote. Measured:
+// with COPYING.GPLv3 removed from the tree, a Copy ran, succeeded, and left the
+// previous run's COPYING.GPLv3 in the output directory, where the next
+// incremental APK packaged it. Only this task writes its output directory, so
+// fsOps.sync removes stale files cleanly while staying configuration-cache safe.
+abstract class BundleNoticesTask : DefaultTask() {
+    @get:Inject
+    abstract val fsOps: FileSystemOperations
 
-    val repoRoot = rootProject.projectDir.parentFile
-    // One list, read by the copy and by the guard below, so the two cannot
-    // name different documents. The names the app opens are kept beside it:
-    // com.vscodroid.util.Notices lists the same six, and NoticesTest compares
-    // the lists, so a rename here fails the build rather than emptying the
-    // dialog on a device.
-    val documents = listOf(
-        "NOTICE.md",
-        "docs/LEGAL_NOTICES.md",
-        "licenses/COPYING.GPLv2",
-        "licenses/COPYING.GPLv3",
-        "licenses/COPYING.LGPLv2.1",
-        "licenses/COPYING.LGPLv3"
-    ).map { File(repoRoot, it) }
-    from(documents)
-    into(layout.buildDirectory.dir("generated/notices"))
+    @get:Internal
+    abstract val repoRootDir: DirectoryProperty
+
+    @get:Input
+    abstract val documentPaths: ListProperty<String>
+
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sourceFiles: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
 
     // A source that is not there fails the build rather than shortening the
-    // copy. Sync and Copy both skip a missing from() without a word, which is
-    // the measurement recorded above: with COPYING.GPLv3 removed the task ran
-    // and reported success. NoticesTest pins every one of these by sha256, but
-    // the test task is not in the packaging graph, so a local bundleRelease or
-    // scripts/build-aab.sh on a checkout with one moved aside reaches a signed
-    // AAB with every packaging gate green, and Notices.readOne then opens that
-    // entry of the licence chooser on its missing-document marker. For the
-    // LGPL-3.0 text that is the one copy a device that installed Ruby has of
-    // the terms GMP ships under.
-    doFirst {
-        val missing = documents.filterNot { it.isFile }
+    // copy. FileSystemOperations.sync skips a missing from() without a word, so
+    // every expected file is checked before the sync runs. NoticesTest pins
+    // every one of these by sha256, but the test task is not in the packaging
+    // graph, so a local bundleRelease or scripts/build-aab.sh on a checkout
+    // with one moved aside would otherwise reach a signed AAB with every
+    // packaging gate green.
+    @TaskAction
+    fun bundle() {
+        val root = repoRootDir.get().asFile
+        val expected = documentPaths.get().map { File(root, it) }
+        val missing = expected.filterNot { it.isFile }
         if (missing.isNotEmpty()) {
             throw GradleException(
-                "bundleNotices: ${missing.joinToString { it.relativeTo(repoRoot).path }} " +
+                "bundleNotices: ${missing.joinToString { it.relativeTo(root).path }} " +
                     "missing from the repository. The licences dialog would ship " +
                     "without it, and the GPL and LGPL require the text to travel " +
                     "with the binaries."
             )
         }
+        fsOps.sync {
+            from(expected)
+            into(outputDir)
+        }
     }
 }
+
+// One list, read by the task registration and by NoticesTest, so the two cannot
+// name different documents. The names the app opens are kept beside it:
+// com.vscodroid.util.Notices lists the same six, and NoticesTest compares
+// the lists, so a rename here fails the build rather than emptying the
+// dialog on a device.
+val noticeDocuments = listOf(
+    "NOTICE.md",
+    "docs/LEGAL_NOTICES.md",
+    "licenses/COPYING.GPLv2",
+    "licenses/COPYING.GPLv3",
+    "licenses/COPYING.LGPLv2.1",
+    "licenses/COPYING.LGPLv3"
+)
 
 android {
     namespace = "com.vscodroid"
@@ -127,7 +147,7 @@ android {
     signingConfigs {
         create("release") {
             storeFile = file(signingProp("storeFile", "VSCODROID_KEYSTORE_FILE",
-                "${System.getProperty("user.home")}/vscodroid-release.jks"))
+                "${providers.systemProperty("user.home").orNull ?: ""}/vscodroid-release.jks"))
             storePassword = signingProp("storePassword", "VSCODROID_KEYSTORE_PASSWORD")
             keyAlias = signingProp("keyAlias", "VSCODROID_KEY_ALIAS", "vscodroid")
             keyPassword = signingProp("keyPassword", "VSCODROID_KEY_PASSWORD")
@@ -136,7 +156,7 @@ android {
 
     defaultConfig {
         applicationId = "com.vscodroid"
-        minSdk = 30
+        minSdk = 29
         // Held at 36 on purpose, and lint's OldTargetApi is answered rather than
         // ignored. Targeting 37 blocks local network access by default, so a dev
         // server running here stops being reachable from another device on the
@@ -148,8 +168,8 @@ android {
         // browser simply times out.
         @Suppress("OldTargetApi")
         targetSdk = 36
-        versionCode = 19
-        versionName = "1.8.0"
+        versionCode = 23
+        versionName = "1.11.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -211,8 +231,8 @@ android {
 
         // The biggest single file in that tree, which is what an install that
         // already holds the tree needs rather than the total. Extraction writes
-        // through <dest>.tmp~ and renames, so re-unpacking over an existing tree
-        // needs room for one more copy of one file at a time, at 1.139.1 the
+        // through a uniquely named sibling temporary file and renames, so re-unpacking
+        // over an existing tree needs room for one more copy of one file at a time, at 1.139.1 the
         // Copilot extension's 91.8 MiB runtime.node, and not for a second copy of
         // the tree. FirstRunSetup.requiredExtractionBytes is where the two meet.
         //
@@ -361,18 +381,6 @@ android {
         }
     }
 
-    // The attribution documents, packaged so they reach the device. See
-    // `bundleNotices` at the foot of this file for why they are copied rather
-    // than committed here.
-    //
-    // Named by the task, not by its directory, and that is what carries the
-    // dependency. A bare path is a directory something happens to fill, so
-    // every consumer has to declare the producer itself or Gradle refuses the
-    // build at validation. Lint has several such consumers and AGP adds more
-    // between versions; naming the task answers for all of them at once.
-    // `bundleNotices` is registered above for this reason and no other.
-    sourceSets["main"].assets.srcDir(bundleNotices)
-
     lint {
         // The baseline is what makes this affordable: the 3 issues recorded in
         // lint-baseline.xml are filtered out of every report, so what remains is
@@ -438,21 +446,24 @@ android {
         // network reason in defaultConfig; that deadline is a decision to take
         // from the report, not a failed build.
         //
-        // The four Play SDK Index ids are the same case. Lint fetches Google's
+        // The five Play SDK Index ids are the same case. Lint fetches Google's
         // index, cached for a week, and reports a non-blocking label on a pinned
         // version, such as the asset-delivery 2.2.2 this build keeps on purpose,
         // as a warning. Listing an id sets its severity whatever the label, and
         // lint has no override that tells the two apart, so a BLOCKING label on
         // these is informational here too. Its message still opens "[Prevents
         // app release in Google Play Console]", and Play Console refuses that
-        // upload. RiskyLibrary is reported only for a blocking critical issue
-        // and stays an error.
+        // upload, so release.yml reads the lint report for that label after
+        // lint has run (scripts/check-lint-baseline.py --play-console-labels).
+        // RiskyLibrary is reported only for a blocking critical issue and stays
+        // an error.
         informational += listOf(
             "GradleDependency",
             "AndroidGradlePluginVersion",
             "ExpiringTargetSdkVersion",
             "OutdatedLibrary",
             "PlaySdkIndexDeprecated",
+            "PlaySdkIndexGenericIssues",
             "PlaySdkIndexNonCompliant",
             "PlaySdkIndexVulnerability",
         )
@@ -473,6 +484,28 @@ android {
         compilerOptions {
             jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
         }
+    }
+}
+
+// Wire attribution and licence documents through the Variant API so AGP
+// registers both the generated assets directory and its producer task edges for
+// every variant (asset merges and lint) without legacy sourceSets provider opt-outs.
+androidComponents {
+    val repoRoot = rootProject.projectDir.parentFile
+    val documents = noticeDocuments
+    onVariants { variant ->
+        val variantCap = variant.name.replaceFirstChar { it.uppercase() }
+        val bundleNotices = tasks.register<BundleNoticesTask>("bundle${variantCap}Notices") {
+            group = "build"
+            description = "Copies the attribution and licence documents into the ${variant.name} APK's assets."
+            repoRootDir.set(repoRoot)
+            documentPaths.set(documents)
+            sourceFiles.from(documents.map { File(repoRoot, it) })
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            bundleNotices,
+            BundleNoticesTask::outputDir,
+        )
     }
 }
 
@@ -535,6 +568,9 @@ dependencies {
 
 tasks.withType<Test> {
     useJUnitPlatform()
+    // JBR routes java.io through NIO, so static Files mocks intercept class loading.
+    // Keep test-worker class loading independent of those filesystem mocks.
+    jvmArgs("-Djbr.java.io.use.nio=false")
     // The whole suite runs in one JVM (no forkEvery), and a Gradle test worker gets a 512 MB
     // heap unless told otherwise. What earlier test classes keep reachable, MockK stubs among
     // it, still counts against that late in the run. CI died with "OutOfMemoryError: Java heap
@@ -543,8 +579,12 @@ tasks.withType<Test> {
     // what holds the stubs.
     maxHeapSize = "2g"
     // MockK needs reflective access to Files internals for publication failure tests,
-    // and to UUID's for the one that forces a temporary name to collide.
-    jvmArgs("--add-opens=java.base/java.nio.file=ALL-UNNAMED", "--add-opens=java.base/java.util=ALL-UNNAMED")
+    // to UUID's for temporary name collisions, and to ZIP internals for the extraction barrier.
+    jvmArgs(
+        "--add-opens=java.base/java.nio.file=ALL-UNNAMED",
+        "--add-opens=java.base/java.util=ALL-UNNAMED",
+        "--add-opens=java.base/java.util.zip=ALL-UNNAMED",
+    )
     // A Unix socket path holds 107 bytes and macOS's default temporary directory is long
     // enough for a fixture's socket name to pass that, which fails every editor start in
     // the service tests there, so those fixtures need a short one.
@@ -675,6 +715,11 @@ tasks.withType<Test> {
     inputs.file(rootProject.projectDir.parentFile.resolve("scripts/verify-server-tree.py"))
         .withPropertyName("serverTreeGate")
         .withPathSensitivity(PathSensitivity.RELATIVE)
+    // OpensslConfigTest holds OPENSSL_MODULES to the directory this script puts the
+    // legacy provider in.
+    inputs.file(rootProject.projectDir.parentFile.resolve("scripts/download-termux-tools.sh"))
+        .withPropertyName("termuxToolsDownloadScript")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
     // AuthBootstrapTest and WorkbenchPatchBehavior spawn these two Node self-checks
     // directly, and test-workbench-layout.js reads the panel-position fixture.
     // Declared per file with inputs.file so a directory spelling does not disarm
@@ -777,17 +822,23 @@ tasks.withType<Test> {
     //   res/layout       PickerAccessibilityWiringTest, TextContrastTest
     //   res/values       PickerAccessibilityWiringTest, ThemeEdgeToEdgeTest,
     //                    TextContrastTest, StartColorTest
+    //   res/values-v30   ThemeEdgeToEdgeTest
     //   res/values-v31   StartColorTest
     //   res/xml          BackupRulesParityTest
     //
-    // layout/, values/, values-v31/ and xml/ only. Nothing reads drawable/ or
-    // mipmap-*/, and the mipmaps are images whose hashes would be paid for on
-    // every run and never asked about. Widen this the moment a suite reads one
-    // of them:
+    // values-v30 was missing from this list while ThemeEdgeToEdgeTest read it:
+    // setting window_cutout_mode to 1 there left the task UP-TO-DATE and green.
+    // The translated strings.xml files are declared above, as translatedStrings.
+    //
+    // layout/, values/, values-v30/, values-v31/ and xml/ only. Nothing reads
+    // drawable/ or mipmap-*/, and the mipmaps are images whose hashes would be
+    // paid for on every run and never asked about. Widen this the moment a suite
+    // reads one of them:
     //   grep -rn 'File("src/main/res' android/app/src/test/kotlin
     inputs.files(
         fileTree("src/main/res/layout"),
         fileTree("src/main/res/values"),
+        fileTree("src/main/res/values-v30"),
         fileTree("src/main/res/values-v31"),
         fileTree("src/main/res/xml"),
     )
@@ -887,35 +938,6 @@ val checkPatchFingerprints = tasks.register<Exec>("checkPatchFingerprints") {
     )
 }
 
-// The same script fetch-vscode-oss.sh runs, pointed at the tree that actually
-// gets packaged instead of the one that was downloaded. Those are two different
-// trees and only the second ships: server/vscode-reh is copied into assets/ by
-// package-assets.sh, locally and in build.yml and release.yml alike, and
-// build-native-addons.sh then writes its .node files INTO that copy. Several
-// steps read the packaged tree afterwards -- build-glibc-shim.sh --scan,
-// check-langserver-patterns.py, the "Verify assets" existence check -- but this
-// is the only one that asks whether the tree is VALID.
-//
-// Be honest about where it earns its keep, because the obvious answer is wrong.
-// In CI this is defence in depth rather than a hole being closed: release.yml has
-// no assets cache and always fetches, so the fetch-side run always happens; in
-// build.yml a cache miss or a restore-keys partial hit both leave
-// `cache-hit != 'true'`, so the fetch runs there too; and on an EXACT assets-cache
-// hit the restored tree necessarily passed this same script already, because
-// scripts/verify-server-tree.py is itself part of that cache key. What it does
-// cover is the local path -- fetch once, then build repeatedly for days, possibly
-// after patches/ or branding/ have moved underneath -- and any future workflow
-// that packages a tree without fetching one. Do not fold it back into
-// fetch-vscode-oss.sh: that script only ever sees the copy it just made.
-//
-// What it catches that checkPatchFingerprints cannot: staleness that is not a
-// missing patch. Measured on the tree in a working checkout on 2026-08-15 --
-// fingerprints exited 0 while this exited 1, on the same tree in the same
-// second, because the packaged workbench.css was built before an activity-bar
-// change that is appended at server-build time rather than applied as a patch.
-//
-// 0.56s on the real 699 MB tree, no network: one walk for native binaries, plus
-// product.json and workbench.css.
 /**
  * Refuses a packaged tree whose native addons are still the upstream glibc builds.
  *
@@ -980,8 +1002,8 @@ val verifyNativeAddons = tasks.register<Exec>("verifyNativeAddons") {
             "\n" +
             "scripts/build-all.sh runs them in the order that works. If the\n" +
             "missing half is the compatibility shim rather than an addon, that is\n" +
-            "scripts/build-glibc-shim.sh, which download-termux-tools.sh removes\n" +
-            "as a side effect of refreshing its own libraries."
+            "scripts/build-glibc-shim.sh, which has not run since the addons it\n" +
+            "scans were last written."
     )
 }
 
@@ -1071,21 +1093,56 @@ val verifyPackagedAlignment = tasks.register<Exec>("verifyPackagedAlignment") {
     )
 }
 
+// The same script fetch-vscode-oss.sh runs, pointed at the tree that actually
+// gets packaged instead of the one that was downloaded. Those are two different
+// trees and only the second ships: server/vscode-reh is copied into assets/ by
+// package-assets.sh, locally and in build.yml and release.yml alike, and
+// build-native-addons.sh then writes its .node files INTO that copy. Several
+// steps read the packaged tree afterwards -- build-glibc-shim.sh --scan,
+// check-langserver-patterns.py, the "Verify assets" existence check -- but this
+// is the only one that asks whether the tree is VALID.
+//
+// Be honest about where it earns its keep, because the obvious answer is wrong.
+// In CI this is defence in depth rather than a hole being closed: release.yml has
+// no assets cache and always fetches, so the fetch-side run always happens; in
+// build.yml a cache miss or a restore-keys partial hit both leave
+// `cache-hit != 'true'`, so the fetch runs there too; and on an EXACT assets-cache
+// hit the restored tree necessarily passed this same script already, because
+// scripts/verify-server-tree.py is itself part of that cache key. What it does
+// cover is the local path -- fetch once, then build repeatedly for days, possibly
+// after patches/ or branding/ have moved underneath -- and any future workflow
+// that packages a tree without fetching one. Do not fold it back into
+// fetch-vscode-oss.sh: that script only ever sees the copy it just made.
+//
+// What it catches that checkPatchFingerprints cannot: staleness that is not a
+// missing patch. Measured on the tree in a working checkout on 2026-08-15 --
+// fingerprints exited 0 while this exited 1, on the same tree in the same
+// second, because the packaged workbench.css was built before an activity-bar
+// change that is appended at server-build time rather than applied as a patch.
+//
+// 0.56s on the real 699 MB tree, no network: one walk for native binaries, plus
+// product.json and workbench.css.
+// Explicit opt-in for stub-asset CI invocations (such as r8.yml and the stub
+// androidTest compile in build.yml). Asset packaging gates fail loudly by
+// default unless -Pvscodroid.stubAssets=true is passed explicitly.
+val stubAssets = providers.gradleProperty("vscodroid.stubAssets")
+    .map { it.equals("true", ignoreCase = true) }
+    .orElse(false)
+
 val verifyServerTree = tasks.register<Exec>("verifyServerTree") {
     group = "verification"
     description = "Checks the server tree in assets/ is one this app can run."
 
     val serverTree = "android/app/src/main/assets/vscode-reh"
-    val entryPoint = file("src/main/assets/vscode-reh/out/server-main.js")
+    val isStubAssets = stubAssets
 
     workingDir = rootProject.projectDir.parentFile
     commandLine("python3", "scripts/verify-server-tree.py", serverTree)
 
-    // Absent is not stale, for the same reason as the task above: the lint and
-    // unit-test jobs create assets/vscode-reh/out as an empty stub purely so
-    // Gradle will configure, and a tree that was never downloaded has nothing to
-    // verify. Any tree that can produce a working APK has this file.
-    onlyIf { entryPoint.isFile }
+    // Fail loudly unless the caller explicitly asked for a stub-asset build.
+    // This also guarantees the xterm hook checks in verify-server-tree.py run
+    // on every real packaging build.
+    onlyIf { !isStubAssets.get() }
 
     failOnExit(
         "The server tree in assets/ is not one this app can run.\n" +
@@ -1122,12 +1179,15 @@ val verifyServerTree = tasks.register<Exec>("verifyServerTree") {
 // produced the mixture, not here.
 val jniLibsStubCeiling = 1000L
 
-// Asked by both packaging gates below, so they arm and skip together on one
-// answer rather than on two copies of it: a tree worth examining for one is
-// worth examining for the other, and a placeholder tree is neither's business.
-fun jniLibsHoldsRealBinary(): Boolean =
-    file("src/main/jniLibs/arm64-v8a").listFiles()
-        ?.any { it.name.endsWith(".so") && it.length() >= jniLibsStubCeiling } == true
+// Asked by the jniLibs packaging gates below, so they arm and skip together on
+// one answer rather than on copies of it. Lives in a plain object taking a File
+// so task onlyIf lambdas never capture the Gradle script instance under
+// configuration cache.
+object PackagingChecks {
+    fun jniLibsHoldsRealBinary(jniLibsDir: File, stubCeiling: Long): Boolean =
+        jniLibsDir.listFiles()
+            ?.any { it.name.endsWith(".so") && it.length() >= stubCeiling } == true
+}
 
 // Every binary in jniLibs, checked where it is packaged rather than only where
 // it was downloaded.
@@ -1156,6 +1216,9 @@ fun jniLibsHoldsRealBinary(): Boolean =
 val verifyBundledBinaries = tasks.register<Exec>("verifyBundledBinaries") {
     group = "verification"
     description = "Checks every bundled binary in jniLibs can load on Android."
+
+    val jniLibsDir = appJniLibsDir
+    val stubCeiling = jniLibsStubCeiling
 
     workingDir = rootProject.projectDir.parentFile
     commandLine(
@@ -1190,7 +1253,7 @@ val verifyBundledBinaries = tasks.register<Exec>("verifyBundledBinaries") {
     // mean distinguishing a truncated binary from the placeholder by content
     // rather than size, and that trade is not worth failing the three jobs that
     // legitimately write a placeholder.
-    onlyIf { jniLibsHoldsRealBinary() }
+    onlyIf { PackagingChecks.jniLibsHoldsRealBinary(jniLibsDir, stubCeiling) }
 
     failOnExit(
         "A bundled binary in jniLibs cannot load on Android.\n" +
@@ -1205,8 +1268,9 @@ val verifyBundledBinaries = tasks.register<Exec>("verifyBundledBinaries") {
             "In CI a cached jniLibs is restored whole with every download step\n" +
             "skipped, so a binary here can be older than the tree. It cannot be\n" +
             "older than this checker: scripts/verify-android-elf.py is hashed\n" +
-            "into all three cache keys, so tightening it misses the cache and\n" +
-            "refetches. Re-run the owning script above; do not bust a cache."
+            "into every download and asset cache key, so tightening it misses\n" +
+            "the cache and refetches. Re-run the owning script above; do not\n" +
+            "bust a cache."
     )
 }
 
@@ -1231,7 +1295,7 @@ val verifyBundledBinaries = tasks.register<Exec>("verifyBundledBinaries") {
 //   * Environment.kt names libnode.so, libbash.so, libgit.so, libldmusl.so and
 //     libexec-trampoline.so directly;
 //   * FirstRunSetup.setupToolSymlinks() maps bash, git, node, python3, python,
-//     rg, tmux, make, ssh and ssh-keygen onto their lib*.so, and
+//     rg, tmux, make, ssh, ssh-keygen, scp and sftp onto their lib*.so, and
 //     setupGitCore() maps every git-remote-<protocol> onto libgit-remote-curl.so.
 // A missing one is not a degraded feature: the symlink resolves to nothing, and
 // a PATH lookup for the command fails with ENOENT, which on a device is
@@ -1250,10 +1314,16 @@ val requiredJniLibs = listOf(
     "libgit-remote-curl.so",
     "libldmusl.so",
     "libmake.so",
+    // What moves a device folder's kept copy to a free name without replacing a file
+    // made there meanwhile. Missing, the engine looks at the name and then moves, as it
+    // did before, with nothing to say the helper is not there.
+    "libmove-noreplace.so",
     "libnode.so",
     "libpython.so",
     "libripgrep.so",
+    "libscp.so",
     "libseccomp-shim.so",
+    "libsftp.so",
     "libssh.so",
     "libssh-keygen.so",
     "libtmux.so",
@@ -1269,10 +1339,13 @@ val jniLibProducers = mapOf(
     "libgit-remote-curl.so" to "scripts/download-termux-tools.sh",
     "libldmusl.so" to "scripts/download-musl-loader.sh",
     "libmake.so" to "scripts/download-termux-tools.sh",
+    "libmove-noreplace.so" to "scripts/build-move-noreplace.sh",
     "libnode.so" to "scripts/download-node.sh",
     "libpython.so" to "scripts/download-python.sh",
     "libripgrep.so" to "scripts/fetch-vscode-oss.sh",
+    "libscp.so" to "scripts/download-termux-tools.sh",
     "libseccomp-shim.so" to "scripts/build-claude-shim.sh",
+    "libsftp.so" to "scripts/download-termux-tools.sh",
     "libssh.so" to "scripts/download-termux-tools.sh",
     "libssh-keygen.so" to "scripts/download-termux-tools.sh",
     "libtmux.so" to "scripts/download-termux-tools.sh",
@@ -1282,11 +1355,12 @@ val verifyRequiredBinaries = tasks.register("verifyRequiredBinaries") {
     group = "verification"
     description = "Checks every binary the app resolves by name is in jniLibs."
 
-    val jniLibsDir = file("src/main/jniLibs/arm64-v8a")
+    val jniLibsDir = appJniLibsDir
+    val stubCeiling = jniLibsStubCeiling
     val required = requiredJniLibs
     val producers = jniLibProducers
 
-    onlyIf { jniLibsHoldsRealBinary() }
+    onlyIf { PackagingChecks.jniLibsHoldsRealBinary(jniLibsDir, stubCeiling) }
 
     doLast {
         val missing = required.filterNot { File(jniLibsDir, it).isFile }
@@ -1326,13 +1400,16 @@ val verifyBundledShellPaths = tasks.register<Exec>("verifyBundledShellPaths") {
     group = "verification"
     description = "Checks no bundled binary names Termux's prefix as its shell."
 
+    val jniLibsDir = appJniLibsDir
+    val stubCeiling = jniLibsStubCeiling
+
     workingDir = rootProject.projectDir.parentFile
     commandLine(
         "python3", "scripts/patch-default-shell.py",
         "--check", "android/app/src/main/jniLibs/arm64-v8a",
     )
 
-    onlyIf { jniLibsHoldsRealBinary() }
+    onlyIf { PackagingChecks.jniLibsHoldsRealBinary(jniLibsDir, stubCeiling) }
 
     failOnExit(
         "A bundled binary names a shell inside Termux's data directory.\n" +
@@ -1347,6 +1424,32 @@ val verifyBundledShellPaths = tasks.register<Exec>("verifyBundledShellPaths") {
             "\n" +
             "In CI this most likely means a cached jniLibs restored a binary\n" +
             "placed before that rewrite existed: bust the assets cache."
+    )
+}
+
+val verifyBundledSshProgramPaths = tasks.register<Exec>("verifyBundledSshProgramPaths") {
+    group = "verification"
+    description = "Checks no bundled binary names an app-data directory as its ssh program."
+
+    val jniLibsDir = appJniLibsDir
+    val stubCeiling = jniLibsStubCeiling
+
+    workingDir = rootProject.projectDir.parentFile
+    commandLine(
+        "python3", "scripts/patch-ssh-program.py",
+        "--check", "android/app/src/main/jniLibs/arm64-v8a",
+    )
+
+    onlyIf { PackagingChecks.jniLibsHoldsRealBinary(jniLibsDir, stubCeiling) }
+
+    failOnExit(
+        "A bundled OpenSSH helper names an ssh executable inside an app\n" +
+            "data directory. The FAIL line above names the file. Because the\n" +
+            "path contains '/', execvp() skips PATH and fails with ENOENT on\n" +
+            "a device.\n" +
+            "\n" +
+            "Re-run scripts/download-termux-tools.sh, which rewrites\n" +
+            "_PATH_SSH_PROGRAM to PATH lookup before verifying ELFs."
     )
 }
 
@@ -1372,6 +1475,15 @@ val verifyBundledShellPaths = tasks.register<Exec>("verifyBundledShellPaths") {
 val checkPackOverlap = tasks.register<Exec>("checkPackOverlap") {
     group = "verification"
     description = "Checks no asset pack ships a file the base module already ships."
+
+    val projectRootDir = androidDir
+
+    // The same question of every pack, found the way check-pack-overlap.py finds
+    // them, so a pack added later is covered here without this line being edited.
+    fun anyPackHoldsPayload(): Boolean =
+        projectRootDir.listFiles()
+            ?.any { it.isDirectory && it.name.startsWith("toolchain_") &&
+                File(it, "src/main/assets/usr").isDirectory } == true
 
     workingDir = rootProject.projectDir.parentFile
     commandLine("python3", "scripts/check-pack-overlap.py")
@@ -1436,25 +1548,35 @@ val checkBundleSize = tasks.register<Exec>("checkBundleSize") {
  * `download-extensions.sh` rewrites the conditional; this is what stops a tree
  * assembled from an older extraction shipping without it.
  *
- * Armed by the directory rather than unconditionally: the lint and unit-test
- * jobs stub an empty extensions tree, and checking one would report a pass for
- * a question it never asked.
+ * Fails loudly when the extension tree is missing unless the caller explicitly
+ * passes `-Pvscodroid.stubAssets=true`.
  */
 val verifyPythonPlatform = tasks.register<Exec>("verifyPythonPlatform") {
     group = "verification"
     description = "Checks the bundled Python extension answers Linux on this platform."
 
     val extensions = File(projectDir, "src/main/assets/extensions")
-    val tree = extensions.listFiles()
-        ?.firstOrNull { it.name.startsWith("ms-python.python-") }
+    val isStubAssets = stubAssets
 
     workingDir = rootProject.projectDir.parentFile
-    commandLine(
-        "python3", "scripts/patch-python-platform.py", "--check",
-        tree?.let { "android/app/src/main/assets/extensions/${it.name}" } ?: "missing",
-    )
+    commandLine("python3", "scripts/patch-python-platform.py", "--check", "missing")
 
-    onlyIf { tree != null }
+    onlyIf { !isStubAssets.get() }
+
+    doFirst {
+        val tree = extensions.listFiles()
+            ?.firstOrNull { it.name.startsWith("ms-python.python-") }
+            ?: throw GradleException(
+                "No bundled ms-python.python-* extension directory found under " +
+                    "android/app/src/main/assets/extensions.\n\n" +
+                    "Run scripts/download-extensions.sh before packaging, or pass " +
+                    "-Pvscodroid.stubAssets=true for a stub-asset build."
+            )
+        (this as Exec).commandLine(
+            "python3", "scripts/patch-python-platform.py", "--check",
+            "android/app/src/main/assets/extensions/${tree.name}",
+        )
+    }
 
     failOnExit(
         "The bundled Python extension still answers OSType.Unknown on this\n" +
@@ -1480,26 +1602,38 @@ val verifyPythonPlatform = tasks.register<Exec>("verifyPythonPlatform") {
  * `download-python.sh` rewrites the value; this is what stops a tree assembled
  * from an older extraction shipping without it.
  *
- * Armed by the tree rather than unconditionally, like verifyPythonPlatform above
- * and for the same reason: the lint and unit-test jobs stub an empty assets
- * directory, and checking one would report a pass for a question it never asked.
+ * Fails loudly when the Python stdlib tree is missing unless the caller
+ * explicitly passes `-Pvscodroid.stubAssets=true`.
  */
 val verifyVenvHome = tasks.register<Exec>("verifyVenvHome") {
     group = "verification"
     description = "Checks the bundled venv records a home the interpreter can start from."
 
-    val stdlib = File(projectDir, "src/main/assets/usr/lib")
-        .listFiles()
-        ?.firstOrNull { it.name.startsWith("python3.") }
-    val venvModule = stdlib?.let { File(it, "venv/__init__.py") }
+    val usrLib = File(projectDir, "src/main/assets/usr/lib")
+    val isStubAssets = stubAssets
 
     workingDir = rootProject.projectDir.parentFile
-    commandLine(
-        "python3", "scripts/patch-venv-home.py", "--check",
-        stdlib?.let { "android/app/src/main/assets/usr/lib/${it.name}/venv/__init__.py" } ?: "missing",
-    )
+    commandLine("python3", "scripts/patch-venv-home.py", "--check", "missing")
 
-    onlyIf { venvModule?.isFile == true }
+    onlyIf { !isStubAssets.get() }
+
+    doFirst {
+        val stdlib = usrLib.listFiles()
+            ?.firstOrNull { it.name.startsWith("python3.") }
+        val venvModule = stdlib?.let { File(it, "venv/__init__.py") }
+        if (venvModule?.isFile != true) {
+            throw GradleException(
+                "Bundled Python venv module (android/app/src/main/assets/usr/lib/python3.*/venv/__init__.py) " +
+                    "is missing.\n\n" +
+                    "Run scripts/download-python.sh before packaging, or pass " +
+                    "-Pvscodroid.stubAssets=true for a stub-asset build."
+            )
+        }
+        (this as Exec).commandLine(
+            "python3", "scripts/patch-venv-home.py", "--check",
+            "android/app/src/main/assets/usr/lib/${stdlib.name}/venv/__init__.py",
+        )
+    }
 
     failOnExit(
         "The bundled Python still writes a venv home that can name a directory\n" +
@@ -1512,18 +1646,32 @@ val verifyVenvHome = tasks.register<Exec>("verifyVenvHome") {
     )
 }
 
-fun rubyPackHoldsPayload(): Boolean =
-    File(rootProject.projectDir, "toolchain_ruby/src/main/assets/usr").isDirectory
+/**
+ * Refuses a build whose translated NLS bundles are missing, stale, or out of
+ * sync with the packaged server's `_VSCODE_NLS_MESSAGES` key count.
+ *
+ * Fails loudly unless the caller explicitly passes `-Pvscodroid.stubAssets=true`.
+ */
+val verifyNlsParity = tasks.register<Exec>("verifyNlsParity") {
+    group = "verification"
+    description = "Checks translated NLS bundles cover all supported locales and match the server key count."
 
-fun cppPackHoldsPayload(): Boolean =
-    File(rootProject.projectDir, "toolchain_cpp/src/main/assets/usr").isDirectory
+    val isStubAssets = stubAssets
 
-// The same question of every pack, found the way check-pack-overlap.py finds
-// them, so a pack added later is covered here without this line being edited.
-fun anyPackHoldsPayload(): Boolean =
-    rootProject.projectDir.listFiles()
-        ?.any { it.isDirectory && it.name.startsWith("toolchain_") &&
-            File(it, "src/main/assets/usr").isDirectory } == true
+    workingDir = rootProject.projectDir.parentFile
+    commandLine("python3", "scripts/verify-nls-parity.py")
+
+    onlyIf { !isStubAssets.get() }
+
+    failOnExit(
+        "The translated string bundles in android/app/src/main/assets/nls/ do not\n" +
+            "match the packaged server tree. The FAIL line above names which locale\n" +
+            "is missing, stale, or has a different message count than out/nls.keys.json.\n" +
+            "\n" +
+            "Re-run python3 scripts/build-nls-bundles.py after scripts/package-assets.sh,\n" +
+            "or pass -Pvscodroid.stubAssets=true for a stub-asset build."
+    )
+}
 
 // The same question asked of the Ruby asset pack, which is in neither jniLibs
 // nor the app module's assets.
@@ -1543,6 +1691,11 @@ fun anyPackHoldsPayload(): Boolean =
 val verifyRubyPackShellPaths = tasks.register<Exec>("verifyRubyPackShellPaths") {
     group = "verification"
     description = "Checks no file in the Ruby asset pack names Termux's prefix as its shell."
+
+    val projectRootDir = androidDir
+
+    fun rubyPackHoldsPayload(): Boolean =
+        File(projectRootDir, "toolchain_ruby/src/main/assets/usr").isDirectory
 
     workingDir = rootProject.projectDir.parentFile
     commandLine(
@@ -1586,6 +1739,11 @@ val verifyCppPackShellPaths = tasks.register<Exec>("verifyCppPackShellPaths") {
     group = "verification"
     description = "Checks no file in the C/C++ asset pack names Termux's prefix as its shell."
 
+    val projectRootDir = androidDir
+
+    fun cppPackHoldsPayload(): Boolean =
+        File(projectRootDir, "toolchain_cpp/src/main/assets/usr").isDirectory
+
     workingDir = rootProject.projectDir.parentFile
     commandLine(
         "python3", "scripts/patch-default-shell.py",
@@ -1611,20 +1769,6 @@ val verifyCppPackShellPaths = tasks.register<Exec>("verifyCppPackShellPaths") {
 }
 
 
-// Lint's own tasks read the asset directories by path rather than through the
-// source set, so naming the task above does not reach them and they have to be
-// told separately. Two do it today, `generateReleaseLintVitalReportModel` and
-// `lintVitalAnalyzeRelease`, and AGP has moved that set between versions, so
-// this matches the family rather than the two names: a task added later would
-// otherwise fail the build at validation, and only in the release graph.
-//
-// That graph is the one least exercised. `release.yml` runs `assembleRelease`
-// at tag time, `r8.yml` runs `optimizeReleaseResources` and `lintVitalRelease`
-// against a stub tree on a weekly cron and when its watched paths change, and
-// no other workflow runs a release task at all.
-tasks.matching { it.name.contains("Lint") || it.name.contains("lint") }
-    .configureEach { dependsOn(bundleNotices) }
-
 // A dependency of the merge, not of the package or the assemble: the point is
 // to stop the wrong tree getting into an APK rather than to describe one that
 // already did.
@@ -1635,15 +1779,15 @@ tasks.matching { it.name.contains("Lint") || it.name.contains("lint") }
 // the state the check exists to make impossible.
 val packagingGates = listOf(
     checkPatchFingerprints, verifyServerTree, verifyBundledBinaries,
-    verifyRequiredBinaries, verifyBundledShellPaths, verifyRubyPackShellPaths,
-    verifyCppPackShellPaths, verifyNativeAddons, verifyPackagedAlignment,
-    checkPackOverlap, verifyPythonPlatform, verifyVenvHome,
+    verifyRequiredBinaries, verifyBundledShellPaths, verifyBundledSshProgramPaths,
+    verifyRubyPackShellPaths, verifyCppPackShellPaths, verifyNativeAddons,
+    verifyPackagedAlignment, checkPackOverlap, verifyPythonPlatform,
+    verifyVenvHome, verifyNlsParity,
 )
 
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }
     .configureEach {
         dependsOn(packagingGates)
-        dependsOn(bundleNotices)
     }
 
 // The same set, by name, so the graph can be asked whether they are in it.
@@ -1666,12 +1810,9 @@ tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }
 // `optimizeReleaseResources lintVitalRelease` carries none either, so neither
 // pays for this and neither can be failed by it.
 //
-// ⚠️ `gradle.taskGraph.whenReady` is not supported with Gradle's configuration
-// cache, which is off here: gradle.properties sets only jvmargs and the AGP
-// flags, and every build prints the "Consider enabling configuration cache"
-// hint. Whoever turns it on has to move this to a build service or flow action.
-// The question being asked is about the graph, so leaving that unexplained is
-// the failure mode, not the assertion itself.
+// Captures only plain serializable values (projectPrefix, packagingGateNames,
+// File paths and ceiling) ahead of the listener so it remains compatible with
+// Gradle's configuration cache.
 // Derived, not restated. What that changes, said plainly because it cuts both
 // ways: the two lists can no longer disagree, so "wired but not verified" and
 // "verified but not wired" both stop being possible states rather than becoming
@@ -1681,7 +1822,11 @@ tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }
 // named. What it can no longer see is a gate deleted from `packagingGates`
 // outright, because that deletes it from both sides at once. The alarm above is
 // what covers the detachment case that used to be argued for the second list.
+val projectPrefix = "${project.path}:"
 val packagingGateNames = packagingGates.map { it.name }
+val jniLibsDirForGraph = appJniLibsDir
+val stubCeilingForGraph = jniLibsStubCeiling
+val serverMainForGraph = file("src/main/assets/vscode-reh/out/server-main.js")
 
 gradle.taskGraph.whenReady {
     // This project's tasks only. The gates named below are this project's, so a
@@ -1691,8 +1836,7 @@ gradle.taskGraph.whenReady {
     // holds exactly one, :app:mergeReleaseAssets, and the asset packs bring
     // generateAssetPackManifest instead), so this scopes the question rather
     // than filtering anything out yet.
-    val prefix = "${project.path}:"
-    val here = allTasks.filter { it.path.startsWith(prefix) }
+    val here = allTasks.filter { it.path.startsWith(projectPrefix) }
     val packaging = here.map { it.name }
         .filter { it.startsWith("merge") && it.endsWith("Assets") }
 
@@ -1786,8 +1930,8 @@ gradle.taskGraph.whenReady {
     // halves are placeholders together and neither is this check's business.
     // Real binaries beside no server tree is a half-prepared tree, and that
     // mixture is what no gate in this file can see.
-    if (jniLibsHoldsRealBinary() &&
-        !file("src/main/assets/vscode-reh/out/server-main.js").isFile
+    if (PackagingChecks.jniLibsHoldsRealBinary(jniLibsDirForGraph, stubCeilingForGraph) &&
+        !serverMainForGraph.isFile
     ) {
         throw GradleException(
             "This build packages an asset tree (${packaging.joinToString(", ")}) " +
@@ -1878,6 +2022,8 @@ finalizedGates.forEach { (producer, gate) ->
     }
 }
 
+val finalizedGateNames = finalizedGates.map { (producer, gate) -> producer to gate.name }
+
 // What this catches, exactly: the producer runs and its gate does not. That is
 // a gate excluded with `-x`, a gate deleted from this file with its producer
 // left behind, and any edit to the `finalizedBy` wiring above that stops the
@@ -1901,11 +2047,10 @@ finalizedGates.forEach { (producer, gate) ->
 // registered further up this file, and a lambda cannot capture a val declared
 // after it. Gradle accepts any number of these listeners.
 gradle.taskGraph.whenReady {
-    val prefix = "${project.path}:"
-    val present = allTasks.filter { it.path.startsWith(prefix) }.map { it.name }.toSet()
-    val detached = finalizedGates
-        .filter { (producer, gate) -> producer in present && gate.name !in present }
-        .map { (producer, gate) -> "  ${gate.name}, which should follow $producer" }
+    val present = allTasks.filter { it.path.startsWith(projectPrefix) }.map { it.name }.toSet()
+    val detached = finalizedGateNames
+        .filter { (producer, gateName) -> producer in present && gateName !in present }
+        .map { (producer, gateName) -> "  $gateName, which should follow $producer" }
     if (detached.isNotEmpty()) {
         throw GradleException(
             "This build runs a task that a verification gate is attached to, and the " +

@@ -2,6 +2,8 @@ package com.vscodroid.storage
 
 import android.content.ContentResolver
 import android.content.Context
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
@@ -21,6 +23,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
 
 /**
  * A device folder with real structure behind a [ContentResolver], and an `initialSync` to
@@ -55,7 +58,19 @@ abstract class SafInitialSyncTestBase {
     /** How many documents the last sync reported as not copied across. */
     protected var notCopied = 0
 
+    /** The counts of files an open said did not reach the device folder, one entry per notice. */
+    protected val didNotReach = mutableListOf<Int>()
+
+    /** The files an open said it keeps inside the app, as (count, first file) per notice. */
+    protected val keptInApp = mutableListOf<Pair<Int, String>>()
+
+    /** The `.local-` copies an open said it kept beside their files, by name. */
+    protected val localCopies = mutableListOf<String>()
+
     protected val record: File get() = File(mirror.path + SafSyncEngine.SYNCED_RECORD_SUFFIX)
+
+    /** The mark beside [record] that an open of this build sorted the files only the app holds. */
+    protected val sortedMark: File get() = File(mirror.path + SafSyncEngine.SORTED_RECORD_SUFFIX)
 
     protected data class Child(
         val name: String,
@@ -107,6 +122,7 @@ abstract class SafInitialSyncTestBase {
     @AfterEach
     fun tearDownDevice() {
         record.delete()
+        sortedMark.delete()
         unmockkAll()
     }
 
@@ -177,14 +193,72 @@ abstract class SafInitialSyncTestBase {
     protected fun sync() = runBlocking {
         lost.clear()
         notCopied = 0
+        didNotReach.clear()
+        keptInApp.clear()
+        localCopies.clear()
         val engine = SafSyncEngine(context)
         engine.onWriteBackFailed = { lost += it.name }
         engine.onDocumentsNotCopied = { count, _ -> notCopied = count }
+        engine.onUploadIncomplete = { _, count, _ -> didNotReach += count }
+        engine.onFilesKeptInApp = { _, count, first -> keptInApp += count to first }
+        engine.onLocalCopiesPreserved = { copies -> localCopies += copies.map { it.name } }
         engine.initialSync(named("tree"), mirror) { _, _ -> }
         engine
     }
 
     protected fun mirrorFile(name: String) = File(mirror, name)
+
+    /**
+     * The app was updated after the last open wrote [record]: the package's update time is later than the
+     * record's. With [redateRecord] the record is dated a minute before an update a second ago, so a case that
+     * times files against the record does so after this; without it the update is put a second after the record
+     * as it stands. An update alone says nothing of which build wrote the record: [recordLeftByEarlierBuild].
+     */
+    protected fun updatedSinceLastOpen(redateRecord: Boolean = true) {
+        val updatedAt = if (redateRecord) System.currentTimeMillis() - 1_000 else record.lastModified() + 1_000
+        if (redateRecord) check(record.setLastModified(updatedAt - 60_000)) { "could not date the record before the update" }
+        val info = PackageInfo().apply { lastUpdateTime = updatedAt }
+        val packages = mockk<PackageManager>(relaxed = true)
+        every { packages.getPackageInfo(any<String>(), any<Int>()) } returns info
+        every { context.packageManager } returns packages
+    }
+
+    /**
+     * [record] is one an earlier build wrote, 1.10.1 or older, and the app has been updated since: it carries no
+     * [sortedMark], which only an open of this build that sorted the files only the app holds leaves.
+     */
+    protected fun recordLeftByEarlierBuild() {
+        check(record.isFile) { "there is no record to have been written by an earlier build" }
+        sortedMark.delete()
+        updatedSinceLastOpen()
+    }
+
+    /** Runs [then] each time the engine has read a file holding [contents] through to its digest. */
+    protected fun afterReading(contents: String, then: () -> Unit) {
+        mockkStatic(MessageDigest::class)
+        every { MessageDigest.getInstance("SHA-256") } answers {
+            val real = callOriginal()
+            val read = ByteArrayOutputStream()
+            object : MessageDigest("SHA-256") {
+                override fun engineUpdate(input: Byte) {
+                    read.write(input.toInt())
+                    real.update(input)
+                }
+                override fun engineUpdate(input: ByteArray, offset: Int, length: Int) {
+                    read.write(input, offset, length)
+                    real.update(input, offset, length)
+                }
+                override fun engineReset() {
+                    read.reset()
+                    real.reset()
+                }
+                override fun engineDigest(): ByteArray {
+                    if (read.toString() == contents) then()
+                    return real.digest()
+                }
+            }
+        }
+    }
 
     protected companion object {
         /** Old enough that no mirror file is ever kept merely for being newer. */
