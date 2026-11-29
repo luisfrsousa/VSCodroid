@@ -402,6 +402,11 @@ jobs:
           node scripts/test-run-file.js
           node scripts/test-auth-bootstrap.js
           python3 scripts/test-extension-updates.py
+          # A fork carries no release tags, so borrow upstream's into this
+          # runner's clone only. Nothing is pushed, so release.yml never fires.
+          if [ -z "$(git tag --list 'v*')" ]; then
+            git fetch --no-tags https://github.com/rmyndharis/VSCodroid.git 'refs/tags/v*:refs/tags/v*'
+          fi
           python3 scripts/check-extension-updates.py
           node scripts/test-xdg-open.js
           node scripts/test-page-scripts.js
