@@ -22,7 +22,7 @@
 <p align="center">
   <a href="#-manifesto">Manifesto</a> •
   <a href="#-who-this-is-for">Who This Is For</a> •
-  <a href="#-why-now-quantitative-signals">Why Now</a> •
+  <a href="#-why-now">Why Now</a> •
   <a href="#-principles">Principles</a> •
   <a href="#-our-promise">Promise</a> •
   <a href="#-features">Features</a> •
@@ -126,7 +126,7 @@ If you are **ready to learn**, you should be able to **start today**.
 - **Batteries Included**: Node.js, Python 3, Git, npm, SSH, and essential tools bundled out of the box.
 - **Offline-First**: Code without an internet connection. Everything runs locally on your device.
 - **Mobile-Optimized**: Extra Key Row (Ctrl, Alt, Tab, Esc, F1-F12, symbols, cursor trackpad), touch-friendly UI, clipboard bridge.
-- **SSH Out of the Box**: Bundled OpenSSH client and `ssh-keygen`, preconfigured with sane defaults (ed25519, keepalive, `accept-new`).
+- **SSH Out of the Box**: Bundled OpenSSH client (`ssh`, `scp`, `sftp`, and `ssh-keygen`), preconfigured with sane defaults (ed25519, keepalive, `accept-new`).
 - **Language Picker**: Select your languages; Ruby, Java and C/C++ install on demand, via Play Asset Delivery on Play installs, or direct download on sideloaded installs.
 - **Dev Server Preview**: Preview a running dev server in an editor tab beside your code, or hand it to the device's browser. See [Dev Server Preview](docs/USER_GUIDE.md#dev-server-preview) in the user guide for the steps.
 
@@ -144,7 +144,7 @@ If you are **ready to learn**, you should be able to **start today**.
   <em>Code editor with syntax highlighting</em> · <em>Extensions view, showing the bundled extensions</em> · <em>Terminal with Node.js, Git, and bundled tools</em>
 </p>
 
-## 🏗️ Architecture
+## 🏗 Architecture
 
 VSCodroid runs a local VS Code Server instance on your Android device. The VS Code Web Client renders inside a WebView, and the VS Code Server (Node.js) runs as a native ARM64 process. The app retains a loopback endpoint and relays HTTP and WebSocket traffic to Node through a private filesystem socket.
 
@@ -176,10 +176,10 @@ flowchart TD
 
 | Requirement  | Minimum                            |
 | ------------ | ---------------------------------- |
-| Android      | 11 (API 30)                        |
+| Android      | 10 (API 29)                        |
 | Architecture | arm64-v8a                          |
 | WebView      | Chrome 125+                        |
-| RAM          | 4 GB recommended                   |
+| RAM          | 4 GB recommended; the editor server's heap limit is set from it |
 | Storage      | ~800 MB free to install            |
 
 ## 🚀 Getting Started
@@ -230,23 +230,25 @@ adb install android/app/build/outputs/apk/debug/app-debug.apk
 > [!WARNING]
 > **The steps above build the Android shell only.** A runnable app also needs the server tree,
 > the Node runtime and the bundled tools, which the `scripts/download-*.sh` scripts fetch.
-> Five scripts cross-compile with the Android NDK: `scripts/build-native-addons.sh` (which also
+> Eight scripts cross-compile with the Android NDK: `scripts/build-native-addons.sh` (which also
 > needs CMake), `scripts/build-glibc-shim.sh`, `scripts/build-exec-trampoline.sh`,
-> `scripts/build-claude-shim.sh` and `scripts/build-termux-exec.sh`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the order to run them in.
+> `scripts/build-claude-shim.sh`, `scripts/build-termux-exec.sh`, `scripts/build-selfexe-shim.sh`,
+> `scripts/build-move-noreplace.sh` and `scripts/download-java.sh` (which builds the Java pack's `libandroid-spawn.so`). See [CONTRIBUTING.md](CONTRIBUTING.md) for the order to run them in.
 
 ## 📦 Size Estimates
 
 | Metric                                 | Size                 |
 | -------------------------------------- | -------------------- |
-| Play Store download (core)             | ~270 MB              |
-| + Each toolchain (on-demand)           | 11-134 MB per toolchain |
+| Play Store download (core)             | ~210 MB              |
+| + Each toolchain (on-demand)           | 11-153 MB per toolchain |
 | Free space required to install         | ~800 MB              |
 | Extracted to internal storage (core)   | ~603 MB              |
-| Extracted, plus Ruby and Java          | ~830 MB              |
-| Extracted, plus Ruby, Java and C/C++   | ~1,090 MB            |
-| + Codex, on top of any of these        | +360 MB              |
-| RAM usage (typical)                    | ~400-700 MB          |
+| Extracted, plus Ruby and Java          | ~840 MB              |
+| Extracted, plus Ruby, Java and C/C++   | ~1,120 MB            |
+| + Codex, on top of any of these        | +395 MB              |
 
+The core figure, which the totals include, is the size of its files; on disk they take more,
+because the filesystem allocates every file and directory in whole blocks.
 The install figure includes the space needed to allocate missing files and directories
 on encrypted f2fs. Setup measures their block rounding and inode blocks from the
 bundled assets, plus 16 MiB for generated files and filesystem metadata, with a minimum reserve of 128 MiB. Existing files and
@@ -292,8 +294,8 @@ Please read our [Contributing Guide](CONTRIBUTING.md) before submitting a Pull R
 
 Quick links:
 
-- 🐛 [Report a Bug](https://github.com/rmyndharis/VSCodroid/issues/new?template=bug_report.md)
-- 💡 [Request a Feature](https://github.com/rmyndharis/VSCodroid/issues/new?template=feature_request.md)
+- 🐛 [Report a Bug](https://github.com/rmyndharis/VSCodroid/issues/new?template=bug_report.yml)
+- 💡 [Request a Feature](https://github.com/rmyndharis/VSCodroid/issues/new?template=feature_request.yml)
 - 📖 [Documentation](docs/)
 
 ## 📚 Documentation

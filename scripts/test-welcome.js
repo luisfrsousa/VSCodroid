@@ -295,6 +295,81 @@ async function main() {
                 `expressed a preference on gets a decision it never made: ${declared.default}`,
         );
 
+        // Bundled Prettier (esbenp.prettier-vscode) ships active alongside the
+        // built-in TypeScript/JavaScript, JSON, CSS/SCSS/Less and HTML/Handlebars
+        // formatters, and is the sole bundled formatter for Markdown, YAML,
+        // Docker Compose, GraphQL and Vue. Contributing language-scoped
+        // configurationDefaults entries puts Prettier in the DEFAULT scope
+        // (defaultOverrides) for those sixteen shipped languages without setting
+        // a global editor.defaultFormatter that would claim Python or Ignore.
+        // A formatter the user or a workspace names for one of these languages
+        // still wins, because it lands in the same language override and is
+        // merged over this default. A root editor.defaultFormatter does not:
+        // VS Code applies every language override after the merge, so this
+        // default outranks it for these sixteen languages.
+        const PRETTIER_ID = 'esbenp.prettier-vscode';
+        const EXPECTED_FORMATTER_LANGUAGES = [
+            'css',
+            'dockercompose',
+            'graphql',
+            'handlebars',
+            'html',
+            'javascript',
+            'javascriptreact',
+            'json',
+            'jsonc',
+            'less',
+            'markdown',
+            'scss',
+            'typescript',
+            'typescriptreact',
+            'vue',
+            'yaml',
+        ];
+        const contributedDefaults = MANIFEST.contributes.configurationDefaults;
+        assert.strictEqual(
+            contributedDefaults['editor.defaultFormatter'],
+            undefined,
+            'editor.defaultFormatter must never be set globally in configurationDefaults, ' +
+                'where it would claim languages Prettier cannot format (such as Python or Ignore): ' +
+                `${contributedDefaults['editor.defaultFormatter']}`,
+        );
+        assert.strictEqual(
+            contributedDefaults['[python]'],
+            undefined,
+            'Python bundles no formatter and the user guide points to Black Formatter on Open VSX, ' +
+                `so [python] must stay unset: ${JSON.stringify(contributedDefaults['[python]'])}`,
+        );
+        assert.strictEqual(
+            contributedDefaults['[ignore]'],
+            undefined,
+            'Prettier contributes the ignore language id for .prettierignore syntax only and has ' +
+                `no ignore parser: ${JSON.stringify(contributedDefaults['[ignore]'])}`,
+        );
+        const languageBlocks = Object.keys(contributedDefaults)
+            .filter((key) => /^\[.+\]$/.test(key))
+            .sort();
+        assert.deepStrictEqual(
+            languageBlocks,
+            EXPECTED_FORMATTER_LANGUAGES.map((lang) => `[${lang}]`),
+            'configurationDefaults must scope editor.defaultFormatter to the exact sixteen ' +
+                `shipped languages Bundled Prettier formats: ${JSON.stringify(languageBlocks)}`,
+        );
+        for (const lang of EXPECTED_FORMATTER_LANGUAGES) {
+            assert.deepStrictEqual(
+                contributedDefaults[`[${lang}]`],
+                { 'editor.defaultFormatter': PRETTIER_ID },
+                `[${lang}] in configurationDefaults must set only editor.defaultFormatter to ` +
+                    `${PRETTIER_ID}: ${JSON.stringify(contributedDefaults[`[${lang}]`])}`,
+            );
+        }
+
+        // Which layer wins is VS Code's merge and not this manifest's, and nothing
+        // here can run VS Code's configuration model: a copy of it written into
+        // this file could only agree with itself. What the manifest controls is
+        // checked above, the sixteen language blocks and no root key, and the
+        // comment at the top of this block says what VS Code does with them.
+
         // The side bar closing itself when something it leaves no room for comes
         // on screen, which is the whole of the portrait layout fix on this side.
         // The same cases for every route, because two keys decide it and each of

@@ -147,7 +147,7 @@ class SecretKeyInterceptorResponseTest {
     fun setUp() {
         keyReads = 0
         logged.clear()
-        mockEditorGateway()
+        mockEditorGateway().bind(port)
         mockkObject(Logger)
         every { Logger.d(any(), any()) } answers { logged += secondArg<String>() }
         every { Logger.i(any(), any()) } answers { logged += secondArg<String>() }
@@ -226,9 +226,8 @@ class SecretKeyInterceptorResponseTest {
 
     private fun client(supplier: () -> ByteArray = { keyReads += 1; keyBytes.copyOf() }) =
         VSCodroidWebViewClient(
-            allowedPort = port,
-            resourceRoots = emptyList(),
-            sensitiveLocations = emptyList(),
+            allowedPort = { port },
+            resourceRules = noResourceRules(),
             openFolder = { null },
             connectionToken = { null },
             onCrash = {},

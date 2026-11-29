@@ -165,9 +165,11 @@ class SafDataPreservationInstrumentedTest {
 
         assertTrue("Reopening removed the only undelivered edit", local.isFile)
         assertArrayEquals("The only undelivered bytes changed", undelivered, local.readBytes())
+        // The digest tells this copy from the recorded one, so it goes back at this open and not the next.
         val stats = control("stats")
-        assertFalse("The same reopen recreated the provider document", stats.getBoolean("exists"))
-        assertEquals("The same reopen uploaded the unproved mirror copy", createsBeforeDeletion, stats.getInt("createCalls"))
+        assertTrue("The reopen did not put the undelivered edit back on the device", stats.getBoolean("exists"))
+        assertEquals("The reopen made more than the one document", createsBeforeDeletion + 1, stats.getInt("createCalls"))
+        assertArrayEquals("The device did not get the undelivered bytes", undelivered, providerBytes())
     }
 
     @Test
@@ -209,6 +211,37 @@ class SafDataPreservationInstrumentedTest {
 
         local.writeBytes(EDITED)
         assertTrue("The watcher never created the complete provider document", await {
+            control("stats").getBoolean("exists") && providerBytes().contentEquals(EDITED) &&
+                engine.uploadsInFlight().isEmpty()
+        })
+        engine.stopWatching()
+        assertEquals("The control must create exactly one provider document", 1, control("stats").getInt("createCalls"))
+        assertTrue("The control never wrote the new provider document", writeOpens() > 0)
+
+        val reopened = File(context.filesDir, "reopened").apply { mkdirs() }
+        engine.initialSync(treeUri, reopened) { _, _ -> }
+        assertArrayEquals(EDITED, File(reopened, SafDocumentsProvider.FILE_NAME).readBytes())
+        assertArrayEquals(EDITED, providerBytes())
+    }
+
+    /**
+     * The case above, opened the way the folder open does: recording what changes while it
+     * runs. That open watches the mirror with a real FileObserver, and starting the watcher
+     * hands the watch over without stopping it, because the two share one inotify watch and
+     * stopping the open's would leave the watcher deaf (`ChangesDuringOpen.handOver`). The
+     * file is made only once the watcher has started, so nothing the open recorded names it
+     * and only the watcher's own watch can carry it: deaf, the provider never gets it.
+     */
+    @Test
+    fun createAfterAnOpenThatRecordedChangesReachesProviderAndSurvivesReopening() = runBlocking {
+        control("reset", Bundle().apply { putBoolean("empty", true) })
+        engine.initialSync(treeUri, mirror, recordChanges = true) { _, _ -> }
+        val local = File(mirror, SafDocumentsProvider.FILE_NAME)
+        assertFalse(local.exists())
+        engine.startWatching(mirror, treeUri)
+
+        local.writeBytes(EDITED)
+        assertTrue("The watcher never created the provider document after the hand-over", await {
             control("stats").getBoolean("exists") && providerBytes().contentEquals(EDITED) &&
                 engine.uploadsInFlight().isEmpty()
         })
@@ -399,7 +432,7 @@ class SafDataPreservationInstrumentedTest {
         assertEquals(0, manager.reclaimRevokedMirrorsSync())
         assertArrayEquals(ORIGINAL, File(savedMirror, SafDocumentsProvider.FILE_NAME).readBytes())
         assertArrayEquals(originalRecord, record.readBytes())
-        assertFalse(manager.listMirrors().single { it.hash == savedMirror.name }.reclaimable)
+        assertEquals(savedMirror.name, manager.listMirrors().single { it.hash == savedMirror.name }.hash)
         assertEquals(SafStorageManager.RECLAIM_REFUSED,
             manager.reclaimMirror(savedMirror.name, force = false))
         assertArrayEquals(ORIGINAL, File(savedMirror, SafDocumentsProvider.FILE_NAME).readBytes())

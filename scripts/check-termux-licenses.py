@@ -112,9 +112,10 @@ UNSTATED = "custom"
 # The share of the mapped packages upstream has to answer for before the report
 # is worth reading. subjects() counts its own population twice because a
 # narrowed report is the failure mode that reads like a clean one; this is the
-# same floor under the other half. 43 of 44 are read today, so the value leaves
-# room for a handful of subpackages that have no build.sh of their own without
-# leaving room for the package names here to have quietly stopped resolving.
+# same floor under the other half. Nearly all of them are read today, so the
+# value leaves room for a handful of subpackages that have no build.sh of their
+# own without leaving room for the package names here to have quietly stopped
+# resolving.
 MIN_COMPARED_SHARE = 2 / 3
 
 # Binaries a download script renames on the way into jniLibs, and the package
@@ -134,7 +135,7 @@ RENAMED = {
     "bash": ("libbash.so",),
     "git": ("libgit.so", "libgit-remote-curl.so"),
     "make": ("libmake.so",),
-    "openssh": ("libssh.so", "libssh-keygen.so"),
+    "openssh": ("libssh.so", "libssh-keygen.so", "libscp.so", "libsftp.so"),
     "tmux": ("libtmux.so",),
     # download-node.sh names its package in a bare variable rather than in a
     # REQUIRED_PACKAGES array, so this row is also what puts it in the subject

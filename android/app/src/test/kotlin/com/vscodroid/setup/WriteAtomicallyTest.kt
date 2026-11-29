@@ -11,6 +11,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.Paths
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -230,6 +231,59 @@ class WriteAtomicallyTest {
     }
 
     @Test
+    fun `a file that only begins and ends like a temporary file is left by the sweep`() {
+        val alike = File(dir, ".vscodroid-notes.tmp~").apply { writeText("a person's file") }
+        val stray = File(dir, ".vscodroid-2a-0e9d7c61-3b52-4a0f-8f4e-6c1d9b7a5e32.tmp~").apply { writeText("half") }
+
+        assertEquals(4L, sweepStrayTemps(dir))
+
+        assertTrue(alike.exists(), "a file of a person's was taken for a temporary file")
+        assertFalse(stray.exists())
+    }
+
+    /**
+     * What a check of free room calls before it refuses: the directory it names and every one below,
+     * with the bytes given back, so that it can measure again.
+     */
+    @Test
+    fun `a sweep of a tree reaches every directory under it and answers the bytes it gave back`() {
+        val tree = File(dir, "tree")
+        val strays = listOf(
+            File(tree, ".vscodroid-1-0e9d7c61-3b52-4a0f-8f4e-6c1d9b7a5e31.tmp~") to 5,
+            File(tree, "a/.vscodroid-2-0e9d7c61-3b52-4a0f-8f4e-6c1d9b7a5e32.tmp~") to 7,
+            File(tree, "a/b/.vscodroid-3-0e9d7c61-3b52-4a0f-8f4e-6c1d9b7a5e33.tmp~") to 11,
+        )
+        val bystander = File(tree, "a/.vscodroid-notes").apply { parentFile.mkdirs(); writeText("not a temporary file") }
+        for ((stray, bytes) in strays) {
+            stray.parentFile.mkdirs()
+            stray.writeText("x".repeat(bytes))
+        }
+
+        assertEquals(23L, sweepStrayTempsUnder(tree))
+
+        assertTrue(strays.none { it.first.exists() }, "a temporary file below the root was left")
+        assertEquals("not a temporary file", bystander.readText())
+        assertEquals(0L, sweepStrayTempsUnder(tree), "a second look at a tree already swept found something")
+    }
+
+    @Test
+    fun `a sweep of a tree does not follow a link out of it`() {
+        val tree = File(dir, "tree").apply { mkdirs() }
+        val elsewhere = File(dir, "elsewhere").apply { mkdirs() }
+        val outside = File(elsewhere, ".vscodroid-4-0e9d7c61-3b52-4a0f-8f4e-6c1d9b7a5e34.tmp~").apply { writeText("not ours") }
+        Files.createSymbolicLink(File(tree, "out").toPath(), elsewhere.toPath())
+
+        assertEquals(0L, sweepStrayTempsUnder(tree))
+
+        assertTrue(outside.exists(), "the sweep followed a link out of the tree")
+    }
+
+    @Test
+    fun `a sweep of a root that is not there answers nothing`() {
+        assertEquals(0L, sweepStrayTempsUnder(File(dir, "missing")))
+    }
+
+    @Test
     fun `a link or a folder named like a temporary file is neither followed nor removed`() {
         val target = File(dir, "target.bin").apply { writeText("not a temporary file") }
         val link = File(dir, ".vscodroid-3b-1a2b3c4d-0000-4000-8000-000000000001.tmp~")
@@ -242,6 +296,131 @@ class WriteAtomicallyTest {
         assertTrue(Files.isSymbolicLink(link.toPath()), "a link was removed")
         assertEquals("not a temporary file", target.readText())
         assertEquals("inside", File(folder, "kept").readText())
+    }
+
+    /**
+     * The files are reached as `/data/user/0/<package>/...` by most callers and as
+     * `/data/data/<package>/...` by the ones that canonicalise, and the toolchain removal sweeps by the
+     * second while the writers name their temporary file by the first. A sweep that did not see one name
+     * for one file took a write in progress for a stray, and the rename that ends the write then failed.
+     */
+    @Test
+    fun `a sweep that reaches the directory by another spelling leaves a write in progress alone`() {
+        val real = File(dir, "real").apply { mkdirs() }
+        val link = File(dir, "link")
+        Files.createSymbolicLink(link.toPath(), real.toPath())
+
+        val wrote = writeAtomically(File(link, "payload.so")) { out ->
+            sweepStrayTemps(real)
+            out.write("whole".toByteArray())
+        }
+
+        assertTrue(wrote, "the sweep took the temporary file of a write in progress, and its rename failed")
+        assertEquals("whole", File(real, "payload.so").readText())
+    }
+
+    @Test
+    fun `a destination that is a link is replaced by the file`() {
+        val real = File(dir, "real.txt").apply { writeText("the link's target") }
+        val link = File(dir, "link.txt")
+        Files.createSymbolicLink(link.toPath(), real.toPath())
+
+        assertTrue(writeAtomically(link) { it.write("new".toByteArray()) })
+
+        assertFalse(Files.isSymbolicLink(link.toPath()), "the extraction of the app's own files relies on the link being replaced")
+        assertEquals("new", link.readText())
+        assertEquals("the link's target", real.readText())
+    }
+
+    @Test
+    fun `through a link the file it names is written and the link stays`() {
+        val real = File(dir, "dotfiles/.bashrc").apply { parentFile.mkdirs(); writeText("old") }
+        val link = File(dir, ".bashrc")
+        Files.createSymbolicLink(link.toPath(), real.toPath())
+
+        assertTrue(writeAtomically(link, throughLink = true) { it.write("new".toByteArray()) })
+
+        assertTrue(Files.isSymbolicLink(link.toPath()), "the link a person made was replaced by a copy")
+        assertEquals("new", real.readText())
+        assertTrue(File(dir, "dotfiles").listFiles()!!.none { it.name.endsWith(".tmp~") }, "a temporary file was left")
+    }
+
+    /**
+     * A link whose file has gone is still the person's statement of where the file lives, so the file is made
+     * there, resolved against the link's own folder as the kernel resolves it, and the link stays.
+     */
+    @Test
+    fun `through a link that names nothing the file is made where it points and the link stays`() {
+        File(dir, "dotfiles").mkdirs()
+        val link = File(dir, ".bashrc")
+        Files.createSymbolicLink(link.toPath(), Paths.get("dotfiles/missing"))
+
+        assertTrue(writeAtomically(link, throughLink = true) { it.write("new".toByteArray()) })
+
+        assertTrue(Files.isSymbolicLink(link.toPath()), "the link a person made was replaced by a copy")
+        assertEquals("new", File(dir, "dotfiles/missing").readText())
+    }
+
+    /** Through a chain of links the file is made where the last one points, and every link stays. */
+    @Test
+    fun `through a chain of links that ends in nothing every link stays`() {
+        val link = File(dir, ".bashrc")
+        Files.createSymbolicLink(File(dir, "middle").toPath(), Paths.get("missing"))
+        Files.createSymbolicLink(link.toPath(), Paths.get("middle"))
+
+        assertTrue(writeAtomically(link, throughLink = true) { it.write("new".toByteArray()) })
+
+        assertTrue(Files.isSymbolicLink(link.toPath()) && Files.isSymbolicLink(File(dir, "middle").toPath()), "a link was replaced")
+        assertEquals("new", File(dir, "missing").readText())
+    }
+
+    /**
+     * A link into a folder that is not there: making the folder would put back one the person moved away, so
+     * nothing is written, the caller is told, and the link stays.
+     */
+    @Test
+    fun `through a link into a folder that is not there nothing is written and the link stays`() {
+        val link = File(dir, ".bashrc")
+        Files.createSymbolicLink(link.toPath(), Paths.get("gone/bashrc"))
+        var why: String? = null
+
+        assertFalse(writeAtomically(link, { why = it }, throughLink = true) { it.write("new".toByteArray()) })
+
+        assertTrue(Files.isSymbolicLink(link.toPath()), "the link a person made was replaced by a copy")
+        assertFalse(File(dir, "gone").exists(), "the folder the link points into was made")
+        assertTrue(why != null, "the caller was not told why nothing was written")
+    }
+
+    /** A link to a folder names no file to write; the rename fails and the link stays. */
+    @Test
+    fun `through a link to a folder nothing is written and the link stays`() {
+        val folder = File(dir, "dotfiles").apply { mkdirs() }
+        val link = File(dir, ".bashrc")
+        Files.createSymbolicLink(link.toPath(), folder.toPath())
+
+        assertFalse(writeAtomically(link, throughLink = true) { it.write("new".toByteArray()) })
+
+        assertTrue(Files.isSymbolicLink(link.toPath()), "the link a person made was replaced by a copy")
+        assertTrue(folder.isDirectory && folder.list().isNullOrEmpty(), "something was written into the folder")
+        assertTrue(dir.listFiles()!!.none { it.name.endsWith(".tmp~") }, "a temporary file was left")
+    }
+
+    /**
+     * Links that lead round in a circle name no file at all, and none of them is replaced. A caller that asks
+     * why is told which name could not be followed.
+     */
+    @Test
+    fun `through links that lead round in a circle nothing is written`() {
+        val link = File(dir, ".bashrc")
+        Files.createSymbolicLink(File(dir, "a").toPath(), Paths.get("b"))
+        Files.createSymbolicLink(File(dir, "b").toPath(), Paths.get("a"))
+        Files.createSymbolicLink(link.toPath(), Paths.get("a"))
+        var why: String? = null
+
+        assertFalse(writeAtomically(link, { why = it }, throughLink = true) { it.write("new".toByteArray()) })
+
+        assertTrue(listOf(".bashrc", "a", "b").all { Files.isSymbolicLink(File(dir, it).toPath()) }, "a link was replaced")
+        assertEquals(".bashrc is a link that cannot be followed to a file", why, "the caller was not told why nothing was written")
     }
 
     @Test

@@ -365,6 +365,135 @@ class ToolchainCardStateTest {
     }
 
     @Nested
+    inner class CancelsWhoseEndIsStillToBeReported {
+
+        /**
+         * Play reports a download it stopped through the listener, after the Cancel tap, and that CANCELED ends the
+         * manager's request for the pack by name. With Install offered at the tap, an Install made before the report
+         * had its own request ended by it: the screen took the pack off its outstanding list, could hand the Play
+         * listener back while the new download ran, and the toolchain was installed only at the next launch. In the
+         * two states a running download reports, the card offers nothing until the end; progress queued before the
+         * cancel took does not end the wait.
+         */
+        @Test
+        fun `a Play download that was running offers nothing until its cancel is reported`() {
+            for (running in listOf(AssetPackStatus.DOWNLOADING, AssetPackStatus.PENDING)) {
+                val state = manager()
+                state.updateState(go, running, 30)
+
+                assertTrue(state.setCancelling(go), "the card does not wait in state $running")
+
+                val waiting = state.card(go)
+                assertNull(waiting.action, "the card offers ${waiting.action} before the cancel in $running is reported")
+                assertNull(waiting.progressPercent, "a download being cancelled is drawn as still running")
+                state.updateState(go, AssetPackStatus.DOWNLOADING, 31)
+                assertNull(state.card(go).action, "progress queued before the cancel ended the wait")
+
+                state.updateState(go, AssetPackStatus.CANCELED, 0)
+                assertEquals(ToolchainAction.INSTALL, state.card(go).action)
+            }
+        }
+
+        /**
+         * For every other state, and for a card that knows no state, nothing shows that Play reports after its
+         * cancel, and a card that waits with no button is worse than the old race. Not held: the screen draws the
+         * pack as cancelled at once.
+         */
+        @Test
+        fun `a Play download in any other state is not held for a report`() {
+            val others = listOf(
+                AssetPackStatus.WAITING_FOR_WIFI,
+                AssetPackStatus.REQUIRES_USER_CONFIRMATION,
+                AssetPackStatus.TRANSFERRING,
+                AssetPackStatus.COMPLETED,
+                AssetPackStatus.FAILED,
+                AssetPackStatus.UNKNOWN,
+            )
+            for (other in others) {
+                val state = manager()
+                state.updateState(go, other, 0)
+                assertFalse(state.setCancelling(go), "the card waits in state $other for a report nothing shows will come")
+            }
+            assertFalse(manager().setCancelling(go), "a card that knows no state waits for a report")
+        }
+
+        @Test
+        fun `an installed toolchain keeps its badge while its new download is cancelled`() {
+            val state = manager()
+            state.setInstalled(listOf("ruby"))
+            state.updateState(ruby, AssetPackStatus.DOWNLOADING, 30)
+
+            state.setCancelling(ruby)
+
+            assertEquals(ToolchainCard(badge = ToolchainBadge.INSTALLED), state.card(ruby))
+            state.updateState(ruby, AssetPackStatus.CANCELED, 0)
+            assertEquals(ToolchainAction.REMOVE, state.card(ruby).action)
+        }
+
+        /** A report this screen did not hear holds the card no longer than the screen's next start. */
+        @Test
+        fun `the screen's next start ends every wait`() {
+            val state = manager()
+            state.updateState(go, AssetPackStatus.DOWNLOADING, 30)
+            state.setCancelling(go)
+
+            state.endCancelWaits()
+
+            assertEquals(ToolchainAction.CANCEL, state.card(go).action, "the card is not drawn from its last report")
+        }
+
+        /**
+         * A cancelled HTTP transfer holds the pack until it stops, so an Install tapped before then was refused and
+         * the screen said the toolchain was already being installed. The card waits for the transfer's end, which
+         * the manager reports on every way out of it, also while the process still lists it as running.
+         */
+        @Test
+        fun `a cancelled transfer offers nothing until it reports its end`() {
+            val state = manager()
+            state.updateState(go, AssetPackStatus.DOWNLOADING, 30, 7)
+            state.setDownloading(mapOf(go to ToolchainDownloadProgress(7, 30)))
+
+            assertTrue(state.setCancelling(go, 7))
+
+            assertNull(state.card(go).action, "the card offers ${state.card(go).action} while the transfer holds the pack")
+            state.updateState(go, AssetPackStatus.DOWNLOADING, 31, 7)
+            state.setDownloading(mapOf(go to ToolchainDownloadProgress(7, 31)))
+            assertNull(state.card(go).action, "progress of the transfer being cancelled ended the wait")
+
+            state.updateState(go, AssetPackStatus.CANCELED, 0, 7)
+            assertEquals(ToolchainAction.INSTALL, state.card(go).action)
+        }
+
+        /**
+         * A transfer another manager began reports its end to that manager only, a rebuilt screen's case. Its token
+         * leaving the process's snapshot is the end this screen can see.
+         */
+        @Test
+        fun `a cancelled transfer this screen hears nothing from ends when it leaves the snapshot`() {
+            val state = manager()
+            state.setDownloading(mapOf(go to ToolchainDownloadProgress(7, 30)))
+
+            assertTrue(state.setCancelling(go, 7))
+            state.setDownloading(mapOf(go to ToolchainDownloadProgress(7, 40)))
+            assertNull(state.card(go).action, "the card offers ${state.card(go).action} while the transfer holds the pack")
+
+            state.setDownloading(emptyMap())
+            assertEquals(ToolchainAction.INSTALL, state.card(go).action)
+        }
+
+        @Test
+        fun `a cancel waiting on one toolchain leaves the other card alone`() {
+            val state = manager()
+            state.updateState(go, AssetPackStatus.DOWNLOADING, 30)
+            state.updateState(ruby, AssetPackStatus.DOWNLOADING, 40)
+
+            state.setCancelling(go)
+
+            assertEquals(ToolchainAction.CANCEL, state.card(ruby).action)
+        }
+    }
+
+    @Nested
     inner class DownloadsThisScreenWasNotTold {
 
         /**
@@ -508,10 +637,43 @@ class ToolchainCardStateTest {
         @Test
         fun `the card quotes sizes the way the rest of the app quotes them`() {
             val info = requireNotNull(rubyInfo) { "the registry no longer lists Ruby" }
-            val figures = manager().sizeFigures(info)
+            val german = java.util.Locale.GERMANY
+            val figures = manager().sizeFigures(info, german)
 
-            assertEquals(StorageManager.formatSize(info.downloadSize), figures.download)
-            assertEquals(StorageManager.formatSize(info.estimatedSize), figures.installed)
+            assertEquals(StorageManager.formatSize(info.downloadSize, german), figures.download)
+            assertEquals(StorageManager.formatSize(info.estimatedSize, german), figures.installed)
+        }
+
+        /**
+         * The adapter passes no language, so the card reads the default locale,
+         * which is the app's own language (the per-app choice included; the editor's
+         * language is resolved from it too). It wrote "100.0 MB" inside the French
+         * sentence beside it, which asks elsewhere for "Mo".
+         */
+        @Test
+        fun `a card on a French screen writes its sizes in French`() {
+            val info = ToolchainRegistry.ToolchainInfo(
+                packName = "toolchain_test",
+                displayName = "Test",
+                shortLabel = "Test",
+                descriptionRes = 0,
+                estimatedSize = 100_000_000L,
+                downloadSize = 2_500_000L,
+            )
+            val before = java.util.Locale.getDefault()
+            val display = java.util.Locale.getDefault(java.util.Locale.Category.DISPLAY)
+            val format = java.util.Locale.getDefault(java.util.Locale.Category.FORMAT)
+            java.util.Locale.setDefault(java.util.Locale.FRANCE)
+            try {
+                val figures = manager().sizeFigures(info)
+                assertEquals("2,5 Mo", figures.download)
+                assertEquals("100,0 Mo", figures.installed)
+            } finally {
+                // The suite runs in one JVM, so every category goes back as it was.
+                java.util.Locale.setDefault(before)
+                java.util.Locale.setDefault(java.util.Locale.Category.DISPLAY, display)
+                java.util.Locale.setDefault(java.util.Locale.Category.FORMAT, format)
+            }
         }
 
         /**
@@ -537,7 +699,7 @@ class ToolchainCardStateTest {
                 downloadSize = 100_000_000L,
             )
 
-            assertEquals("100.0 MB", manager().sizeFigures(info).installed)
+            assertEquals("100.0 MB", manager().sizeFigures(info, java.util.Locale.US).installed)
         }
     }
 
@@ -684,15 +846,7 @@ class ToolchainAdapterBoundaryTest {
      * Comments are stripped first: this file is named in the adapter's KDoc, and
      * a prose mention of a status must not be read as a decision.
      */
-    private fun code(): String {
-        check(source.isFile) {
-            "ToolchainPickerAdapter.kt not found at ${source.absolutePath}; this test would " +
-                "otherwise pass by looking at nothing"
-        }
-        return source.readText()
-            .replace(Regex("""/\*.*?\*/""", RegexOption.DOT_MATCHES_ALL), " ")
-            .replace(Regex("""//[^\n]*"""), " ")
-    }
+    private fun code(): String = SourceScan.withoutComments(SourceScan.read(source.path))
 
     @Test
     fun `the adapter does not decide anything from a download status`() {

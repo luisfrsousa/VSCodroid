@@ -70,9 +70,8 @@ class TlsFailureNoticeTest {
         view = mockk(relaxed = true)
 
         client = VSCodroidWebViewClient(
-            allowedPort = 13337,
-            resourceRoots = emptyList(),
-            sensitiveLocations = emptyList(),
+            allowedPort = { 13337 },
+            resourceRules = noResourceRules(),
             openFolder = { null },
             connectionToken = { null },
             onCrash = {},

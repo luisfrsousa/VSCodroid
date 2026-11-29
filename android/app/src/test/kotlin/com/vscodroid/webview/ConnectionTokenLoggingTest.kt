@@ -77,7 +77,7 @@ class ConnectionTokenLoggingTest {
     fun setUp() {
         logged.clear()
 
-        mockEditorGateway()
+        mockEditorGateway().bind(41234)
         mockkObject(Logger)
         every { Logger.d(any(), any()) } answers { logged += secondArg<String>() }
         every { Logger.i(any(), any()) } answers { logged += secondArg<String>() }
@@ -279,9 +279,8 @@ class ConnectionTokenLoggingTest {
     @Test
     fun `the page lifecycle callbacks do not log the token`() {
         val client = VSCodroidWebViewClient(
-            allowedPort = 41234,
-            resourceRoots = emptyList(),
-            sensitiveLocations = emptyList(),
+            allowedPort = { 41234 },
+            resourceRules = noResourceRules(),
             openFolder = { null },
             connectionToken = { token },
             onCrash = {},
@@ -349,9 +348,8 @@ class ConnectionTokenLoggingTest {
         every { request.isForMainFrame } returns true
 
         val client = VSCodroidWebViewClient(
-            allowedPort = 41234,
-            resourceRoots = emptyList(),
-            sensitiveLocations = emptyList(),
+            allowedPort = { 41234 },
+            resourceRules = noResourceRules(),
             openFolder = { null },
             connectionToken = { token },
             onCrash = {},
@@ -418,6 +416,27 @@ class ConnectionTokenLoggingTest {
         assertNothingLeaked()
     }
 
+    @Test
+    fun `console credentials are scrubbed from source and message at every level`() {
+        val sourceSecret = "dummy-script-credential"
+        val messageSecret = "dummy-console-credential"
+        val client = VSCodroidWebChromeClient(navigationIsOurs = { false }) { false }
+        listOf(
+            ConsoleMessage.MessageLevel.ERROR, ConsoleMessage.MessageLevel.WARNING,
+            ConsoleMessage.MessageLevel.LOG, ConsoleMessage.MessageLevel.DEBUG, ConsoleMessage.MessageLevel.TIP,
+        ).forEach { level ->
+            val console = mockk<ConsoleMessage>(relaxed = true)
+            every { console.messageLevel() } returns level
+            every { console.lineNumber() } returns 42
+            every { console.sourceId() } returns "https://example.invalid/a.js?api_key=$sourceSecret&module=console"
+            every { console.message() } returns "retry password=$messageSecret diagnostic"
+            client.onConsoleMessage(console)
+        }
+        assertTrue(logged.size == 5, "the console did not emit every level: $logged")
+        assertTrue(logged.all { "example.invalid" in it && "retry" in it && "diagnostic" in it }, logged.toString())
+        assertTrue(logged.none { sourceSecret in it || messageSecret in it }, logged.toString())
+    }
+
     /**
      * The callback still receives the real URL.
      *
@@ -430,9 +449,8 @@ class ConnectionTokenLoggingTest {
     fun `redacting the log does not redact the page-loaded callback`() {
         var seen: String? = null
         val client = VSCodroidWebViewClient(
-            allowedPort = 41234,
-            resourceRoots = emptyList(),
-            sensitiveLocations = emptyList(),
+            allowedPort = { 41234 },
+            resourceRules = noResourceRules(),
             openFolder = { null },
             connectionToken = { token },
             onCrash = {},

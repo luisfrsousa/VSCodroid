@@ -9,6 +9,9 @@ other gate and only show up on a device.
     verify-server-tree.py <tree>
 """
 
+import base64
+import hashlib
+from html.parser import HTMLParser
 import json
 import os
 import pathlib
@@ -68,6 +71,129 @@ PRUNED = (
     "node_modules/@microsoft/mxc-sdk/bin",
     "node_modules/@vscode/sandbox-runtime/vendor/seccomp/x64",
 )
+
+# Every file of the Copilot extension's @github/copilot package, as the build
+# packages it at this pin (@github/copilot 1.0.73, Code - OSS 1.141.2).
+#
+# The build copies that package into the tree while the extension's own build
+# runs its postinstall a second time, and that postinstall deletes and rewrites
+# each of the package's directories (copyCopilotCLIFolders in
+# extensions/copilot/script/postinstall.ts: rm, mkdir, cp). A copy that reads a
+# directory in that moment takes part of it and reports nothing, so a tree came
+# out short with every other check green: one published server lacked
+# definitions/rubber-duck.agent.yaml and definitions/task.agent.yaml, and the
+# sixteen files of sdk/queries/ were there in one build and gone in the next
+# (the server published on 2026-11-17 was without them). build-vscode-oss.sh now
+# completes the copy from the source once the compile has exited; this list is
+# what holds the result to account, on the build side before a tree is
+# published and on the fetch side before one is used.
+#
+# A new pin brings another version of the package and another list. Take it
+# from a tree built at that pin, after two builds have agreed on it:
+#   (cd <tree>/extensions/copilot/node_modules/@github/copilot &&
+#    find . -type f | sed 's#^\./##' | LC_ALL=C sort)
+COPILOT_PACKAGE = "extensions/copilot/node_modules/@github/copilot"
+COPILOT_PACKAGE_FILES = frozenset("""
+    LICENSE.md
+    builtin-skills/customize-cloud-agent/SKILL.md
+    builtin/customize-cloud-agent/SKILL.md
+    copilot-sdk/extension.js
+    copilot-sdk/index.js
+    definitions/code-review.agent.yaml
+    definitions/explore.agent.yaml
+    definitions/rem-agent.agent.yaml
+    definitions/research.agent.yaml
+    definitions/rubber-duck.agent.yaml
+    definitions/security-review.agent.yaml
+    definitions/sidekick/cloud-session-search.yaml
+    definitions/sidekick/github-context-memory.yaml
+    definitions/sidekick/github-context.yaml
+    definitions/sidekick/session-search.yaml
+    definitions/sidekick/subconscious-agent.yaml
+    definitions/sidekick/test-sidekick-persistent.yaml
+    definitions/sidekick/test-sidekick-restart.yaml
+    definitions/sidekick/test-sidekick-trigger-once.yaml
+    definitions/task.agent.yaml
+    npm-loader.js
+    package.json
+    preloads/extension_bootstrap.mjs
+    preloads/extension_sdk_resolver.mjs
+    queries/bash-highlights.scm
+    queries/c-highlights.scm
+    queries/cpp-highlights.scm
+    queries/csharp-highlights.scm
+    queries/css-highlights.scm
+    queries/go-highlights.scm
+    queries/html-highlights.scm
+    queries/java-highlights.scm
+    queries/javascript-highlights.scm
+    queries/json-highlights.scm
+    queries/php-highlights.scm
+    queries/python-highlights.scm
+    queries/ruby-highlights.scm
+    queries/rust-highlights.scm
+    queries/scala-highlights.scm
+    queries/typescript-highlights.scm
+    schemas/api.schema.json
+    schemas/session-events.schema.json
+    sdk/builtin-skills/customize-cloud-agent/SKILL.md
+    sdk/definitions/code-review.agent.yaml
+    sdk/definitions/explore.agent.yaml
+    sdk/definitions/rem-agent.agent.yaml
+    sdk/definitions/research.agent.yaml
+    sdk/definitions/rubber-duck.agent.yaml
+    sdk/definitions/security-review.agent.yaml
+    sdk/definitions/sidekick/cloud-session-search.yaml
+    sdk/definitions/sidekick/github-context-memory.yaml
+    sdk/definitions/sidekick/github-context.yaml
+    sdk/definitions/sidekick/session-search.yaml
+    sdk/definitions/sidekick/subconscious-agent.yaml
+    sdk/definitions/sidekick/test-sidekick-persistent.yaml
+    sdk/definitions/sidekick/test-sidekick-restart.yaml
+    sdk/definitions/sidekick/test-sidekick-trigger-once.yaml
+    sdk/definitions/task.agent.yaml
+    sdk/index.js
+    sdk/prebuilds/linux-arm64/cli-native.node
+    sdk/prebuilds/linux-arm64/runtime.node
+    sdk/queries/bash-highlights.scm
+    sdk/queries/c-highlights.scm
+    sdk/queries/cpp-highlights.scm
+    sdk/queries/csharp-highlights.scm
+    sdk/queries/css-highlights.scm
+    sdk/queries/go-highlights.scm
+    sdk/queries/html-highlights.scm
+    sdk/queries/java-highlights.scm
+    sdk/queries/javascript-highlights.scm
+    sdk/queries/json-highlights.scm
+    sdk/queries/php-highlights.scm
+    sdk/queries/python-highlights.scm
+    sdk/queries/ruby-highlights.scm
+    sdk/queries/rust-highlights.scm
+    sdk/queries/scala-highlights.scm
+    sdk/queries/typescript-highlights.scm
+    sdk/ripgrep/bin/linux-arm64/rg
+    sdk/tgrep/bin/linux-arm64/tgrep
+    shims.txt
+    tgrep/bin/linux-arm64/tgrep
+    tree-sitter-bash.wasm
+    tree-sitter-c.wasm
+    tree-sitter-c_sharp.wasm
+    tree-sitter-cpp.wasm
+    tree-sitter-css.wasm
+    tree-sitter-go.wasm
+    tree-sitter-html.wasm
+    tree-sitter-java.wasm
+    tree-sitter-javascript.wasm
+    tree-sitter-json.wasm
+    tree-sitter-php.wasm
+    tree-sitter-python.wasm
+    tree-sitter-ruby.wasm
+    tree-sitter-rust.wasm
+    tree-sitter-scala.wasm
+    tree-sitter-tsx.wasm
+    tree-sitter-typescript.wasm
+    tree-sitter.wasm
+""".split())
 
 failed = False
 
@@ -228,6 +354,82 @@ def check_language_detection(tree):
         check(False, label, str(error))
         return
     check(result.returncode == 0, label, (result.stdout + result.stderr).strip())
+
+
+class _WebviewCspParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.csp_contents = []
+        self.inline_scripts = []
+        self._in_inline_script = False
+        self._buf = []
+
+    def handle_starttag(self, tag, attrs):
+        name = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if name == "meta" and attr_map.get("http-equiv", "").strip().lower() == "content-security-policy":
+            if "content" in attr_map:
+                self.csp_contents.append(attr_map["content"])
+        elif name == "script" and "src" not in attr_map:
+            self._in_inline_script = True
+            self._buf = []
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "script" and self._in_inline_script:
+            self.inline_scripts.append("".join(self._buf))
+            self._in_inline_script = False
+            self._buf = []
+
+    def handle_data(self, data):
+        if self._in_inline_script:
+            self._buf.append(data)
+
+
+def check_webview_pre_csp(tree):
+    """Verify webview pre/index.html pins its inline script by exact SHA-256 without 'unsafe-inline'."""
+    rel = "out/vs/workbench/contrib/webview/browser/pre/index.html"
+    path = tree / rel
+    try:
+        html = path.read_text(encoding="utf-8")
+    except OSError as e:
+        check(False, f"{rel} is readable", str(e))
+        return
+
+    parser = _WebviewCspParser()
+    parser.feed(html)
+    parser.close()
+
+    script_src_tokens = None
+    for policy in parser.csp_contents:
+        for directive in policy.split(";"):
+            parts = directive.strip().split()
+            if parts and parts[0].lower() == "script-src":
+                script_src_tokens = parts[1:]
+                break
+        if script_src_tokens is not None:
+            break
+
+    if script_src_tokens is None:
+        check(False, "webview pre/index.html CSP script-src omits 'unsafe-inline'",
+              "no <meta http-equiv=\"Content-Security-Policy\"> script-src directive found")
+        check(False, "webview pre/index.html CSP script-src SHA-256 matches inline script",
+              "no <meta http-equiv=\"Content-Security-Policy\"> script-src directive found")
+        return
+
+    lower_tokens = [tok.lower() for tok in script_src_tokens]
+    check("'unsafe-inline'" not in lower_tokens,
+          "webview pre/index.html CSP script-src omits 'unsafe-inline'",
+          "script-src permits 'unsafe-inline'; pin the inline script by exact SHA-256 in patch 0005")
+
+    expected_hashes = [
+        f"'sha256-{base64.b64encode(hashlib.sha256(body.encode('utf-8')).digest()).decode('ascii')}'"
+        for body in parser.inline_scripts
+    ]
+    declared_hashes = [tok for tok in script_src_tokens if tok.startswith("'sha256-") and tok.endswith("'")]
+    ok_hashes = bool(expected_hashes) and set(expected_hashes) == set(declared_hashes)
+    check(ok_hashes,
+          "webview pre/index.html CSP script-src SHA-256 matches inline script",
+          f"expected {expected_hashes or ['<no inline script>']}, found {declared_hashes or ['<none>']}")
 
 
 def main(tree):
@@ -475,14 +677,38 @@ def main(tree):
               "@github/copilot LICENSE.md is the GitHub Copilot CLI License",
               f"{len(terms)} bytes and not the terms NOTICE.md says ship here")
 
+    # The whole package, file by file; COPILOT_PACKAGE_FILES says what takes
+    # files out of it without a word. Only where the package is there at all:
+    # its absence is the REQUIRED lines' to report.
+    package = tree / COPILOT_PACKAGE
+    if present(package, COPILOT_PACKAGE):
+        try:
+            found = {path.relative_to(package).as_posix()
+                     for path in package.rglob("*") if path.is_symlink() or path.is_file()}
+        except OSError as e:
+            found = None
+            check(False, "@github/copilot can be listed", str(e))
+        if found is not None:
+            missing = sorted(COPILOT_PACKAGE_FILES - found)
+            extra = sorted(found - COPILOT_PACKAGE_FILES)
+            said = []
+            if missing:
+                said.append(f"{len(missing)} missing: {', '.join(missing[:8])}")
+            if extra:
+                said.append(f"{len(extra)} not in the list: {', '.join(extra[:8])}")
+            check(not missing and not extra,
+                  f"@github/copilot holds its {len(COPILOT_PACKAGE_FILES)} files and no other",
+                  "; ".join(said) + "; the build completes this package from its source, "
+                  "so a tree built before it did is short, and a new pin needs a new list")
+
     # The line readiness waits for. ProcessManager.probeReadiness refuses to call
     # a spawned start ready until the output reader has seen this sentence,
     # which server-main.js prints from its listen callback; the text is
     # upstream's, so a VS Code bump can change it, and the Kotlin side would
     # then wait for a line nobody prints: every start alive and bound, the poll
     # giving up, the editor never loaded. ServerListeningLineWireTest asks the
-    # same question of a fetched tree, and is skipped where none is fetched,
-    # which is the CI unit-test job; this runs on every packaged tree.
+    # same question and skips only in local checkouts without a fetched server.
+    # Both PR and release unit jobs supply it; this runs on every packaged tree.
     listening = "Extension host agent listening on"
     server_main = tree / "out/server-main.js"
     try:
@@ -518,6 +744,26 @@ def main(tree):
               "query never reaches MainActivity and any forged sign-in callback "
               "naming an armed request id would be accepted")
 
+    # The terminal typing injector (MainActivity.injectTerminalTypedCharacters)
+    # identifies these callbacks by their member names in xterm.js.
+    xterm = tree / "node_modules/@xterm/xterm/lib/xterm.js"
+    try:
+        xterm_text = xterm.read_text(encoding="utf-8", errors="replace")
+        check("_textareaChangeTimer" in xterm_text,
+              "xterm retains the terminal typing timer member",
+              "MainActivity.injectTerminalTypedCharacters matches _textareaChangeTimer; "
+              "an upstream xterm upgrade renamed or minified it")
+        check("_compositionPosition.end" in xterm_text,
+              "xterm retains the terminal composition end member",
+              "MainActivity.injectTerminalTypedCharacters matches _compositionPosition.end; "
+              "an upstream xterm upgrade renamed or minified it")
+        check("_isSendingComposition" in xterm_text,
+              "xterm retains the terminal composition send member",
+              "MainActivity.injectTerminalTypedCharacters matches _isSendingComposition; "
+              "an upstream xterm upgrade renamed or minified it")
+    except OSError as e:
+        check(False, "xterm terminal typing timer is readable", str(e))
+
     # server.js appends its own <script> to workbench.html at every start, by
     # matching the configuration element the page carries, and three things reach
     # the editor only that way: the trusted-domain list that decides whether a
@@ -552,6 +798,7 @@ def main(tree):
               "extendWorkbenchPage in assets/server.js to match the page")
 
     check_default_theme(tree)
+    check_webview_pre_csp(tree)
 
     # The Mobile CSS block is appended to the packaged workbench.css at server
     # build time, and on 2026-08-15 its content changed (the Accounts/Manage
@@ -859,6 +1106,31 @@ def self_test() -> int:
 
     with tempfile.TemporaryDirectory() as tmp:
         tree = pathlib.Path(tmp)
+        package = tree / COPILOT_PACKAGE
+        for name in COPILOT_PACKAGE_FILES:
+            (package / name).parent.mkdir(parents=True, exist_ok=True)
+            (package / name).write_text("x")
+        label = f"@github/copilot holds its {len(COPILOT_PACKAGE_FILES)} files and no other"
+        lost = "definitions/task.agent.yaml"
+        for change, want in (
+            (lambda: None, f"ok      {label}"),
+            (lambda: (package / lost).unlink(), f"FAIL    {label}  1 missing: {lost}"),
+            (lambda: (package / lost).write_text("x"), f"ok      {label}"),
+            (lambda: (package / "definitions/one-more.agent.yaml").write_text("x"),
+             f"FAIL    {label}  1 not in the list: definitions/one-more.agent.yaml"),
+        ):
+            change()
+            out = io.StringIO()
+            failed = False
+            with contextlib.redirect_stdout(out):
+                main(tree)
+            if want not in out.getvalue():
+                print(f"  FAIL   self-test: no line read {want!r}")
+                return 1
+    print("  ok     self-test: a Copilot package short of a file, or with one more, is refused")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = pathlib.Path(tmp)
         for carrying, verdict in ((False, "ok      no "), (True, "FAIL    no ")):
             if carrying:
                 for rel in PRUNED:
@@ -893,6 +1165,77 @@ def self_test() -> int:
                 print(f"  FAIL   self-test: with the default theme {name!r}, no line read {want!r}")
                 return 1
     print("  ok     self-test: a default theme the tree does not contribute is refused")
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = pathlib.Path(tmp)
+        library = tree / "node_modules/@xterm/xterm/lib/xterm.js"
+        library.parent.mkdir(parents=True)
+        for member, label in (
+            ("_textareaChangeTimer", "xterm retains the terminal typing timer member"),
+            ("_compositionPosition.end", "xterm retains the terminal composition end member"),
+            ("_isSendingComposition", "xterm retains the terminal composition send member"),
+        ):
+            for text, verdict in ((member, "ok      "), ("renamedMember", "FAIL    ")):
+                library.write_text(text)
+                out = io.StringIO()
+                failed = False
+                with contextlib.redirect_stdout(out):
+                    main(tree)
+                if verdict + label not in out.getvalue():
+                    print(f"  FAIL   self-test: {label} rename was not detected")
+                    return 1
+    print("  ok     self-test: xterm timer, composition end and composition send member renames are refused")
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = pathlib.Path(tmp)
+        pre_index = tree / "out/vs/workbench/contrib/webview/browser/pre/index.html"
+        pre_index.parent.mkdir(parents=True)
+        script_body = "\n\t\tconst disableServiceWorker = true;\n\t"
+        good_hash = base64.b64encode(hashlib.sha256(script_body.encode("utf-8")).digest()).decode("ascii")
+        bad_hash = base64.b64encode(hashlib.sha256(b"different").digest()).decode("ascii")
+        csp_cases = (
+            (
+                "unsafe-inline",
+                f"<head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' 'self';\"></head>"
+                f"<body><script type=\"module\">{script_body}</script></body>",
+                ("FAIL    webview pre/index.html CSP script-src omits 'unsafe-inline'",),
+            ),
+            (
+                "wrong hash",
+                f"<head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'sha256-{bad_hash}' 'self';\"></head>"
+                f"<body><script type=\"module\">{script_body}</script></body>",
+                (
+                    "ok      webview pre/index.html CSP script-src omits 'unsafe-inline'",
+                    "FAIL    webview pre/index.html CSP script-src SHA-256 matches inline script",
+                ),
+            ),
+            (
+                "valid hash",
+                f"<head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'sha256-{good_hash}' 'self';\"></head>"
+                f"<body><script type=\"module\">{script_body}</script></body>",
+                (
+                    "ok      webview pre/index.html CSP script-src omits 'unsafe-inline'",
+                    "ok      webview pre/index.html CSP script-src SHA-256 matches inline script",
+                ),
+            ),
+        )
+        for case_name, html, wants in csp_cases:
+            pre_index.write_text(html, encoding="utf-8")
+            out = io.StringIO()
+            failed = False
+            with contextlib.redirect_stdout(out):
+                check_webview_pre_csp(tree)
+            text = out.getvalue()
+            for want in wants:
+                if want not in text:
+                    print(f"  FAIL   self-test: webview pre/index.html CSP case {case_name!r} missing {want!r}:\n{text}")
+                    return 1
+            if case_name == "valid hash" and failed:
+                print(f"  FAIL   self-test: webview pre/index.html valid hash case failed:\n{text}")
+                return 1
+            if case_name != "valid hash" and not failed:
+                print(f"  FAIL   self-test: webview pre/index.html {case_name!r} case unexpectedly passed:\n{text}")
+                return 1
+    failed = False
+    print("  ok     self-test: webview pre/index.html CSP rejects unsafe-inline and wrong hashes and accepts valid hashes")
     return 0
 
 

@@ -6,7 +6,12 @@
 // android13 and android14 branches it is absent, so a program that calls it is
 // refused -- and the refusal is not an error it can recover from. That is what
 // kills the Claude Code CLI, whose runtime reaches for it as soon as its event
-// loop starts. See the Claude Code row in the invariants table.
+// loop starts. The CLI here is the musl build its extension brings (patch 0009
+// asks the marketplace for it, because the glibc build is refused even earlier,
+// on set_robust_list and rseq). It sits in the app's storage, where Android
+// refuses execve, so claude-launch.c starts musl's loader on it and hands the
+// loader this shim as --preload=: only the CLI's own process carries it, none of
+// its children.
 //
 // What makes a shim possible at all is that Android refuses with
 // SECCOMP_RET_TRAP rather than a kill: the syscall does not run, SIGSYS is
@@ -42,6 +47,10 @@
 
 #ifndef __NR_epoll_pwait2
 #define __NR_epoll_pwait2 441
+#endif
+
+#ifndef SYS_SECCOMP
+#define SYS_SECCOMP 1
 #endif
 
 extern int *__errno_location(void);
@@ -95,6 +104,14 @@ static void on_sigsys(int sig, siginfo_t *info, void *ctx) {
     ucontext_t *uc = (ucontext_t *)ctx;
     unsigned long *regs = (unsigned long *)uc->uc_mcontext.regs;
 
+    if (info->si_code != SYS_SECCOMP) {
+        // Sent with kill, tgkill or sigqueue, not raised by a refusal. No call was
+        // skipped, si_syscall is not set for it, and x0 is whatever the
+        // interrupted code holds there, such as kill's own result. Nothing to
+        // answer, so nothing is touched.
+        return;
+    }
+
     if (info->si_syscall != __NR_epoll_pwait2) {
         // Not ours, and the call did not run. Answer it rather than leaving the
         // caller with whatever the rollback left in x0, and leave the handler in
@@ -131,13 +148,6 @@ static void on_sigsys(int sig, siginfo_t *info, void *ctx) {
     regs[0] = (unsigned long)r;   // already -errno on failure, which is the ABI
 }
 
-/**
- * Installs the handler before anything else in the process runs.
- *
- * SA_NODEFER so a refusal raised from inside the handler is not held back, and
- * SA_SIGINFO because si_syscall is the only thing that says which call was
- * refused. No restorer: arm64 returns from a signal through the vDSO.
- */
 /**
  * musl's own `struct sigaction`, which is not the kernel's: the mask comes
  * second and is 128 bytes wide, where the kernel wants flags second and an
@@ -202,6 +212,14 @@ int shim_sigaction(int sig, const struct musl_sigaction *act, struct musl_sigact
     return (int)r;
 }
 
+/**
+ * Installs the handler before anything else in the process runs.
+ *
+ * SA_NODEFER so a refusal raised from inside the handler is not held back, and
+ * SA_SIGINFO because only si_code says the signal is a refusal and only
+ * si_syscall says which call was refused. No restorer: arm64 returns from a
+ * signal through the vDSO.
+ */
 __attribute__((constructor)) static void install(void) {
     struct kernel_sigaction sa = { 0 };
     sa.handler = on_sigsys;

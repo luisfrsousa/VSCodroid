@@ -482,22 +482,31 @@ class SafPendingDirectoryRenameTest {
         assertTrue("old/f.txt" in kept)
     }
 
-    @Test fun `a chained rename fallback retains guards at the provider path actually moved`() {
+    @Test fun `a chained rename retains guards at the provider path actually moved`() {
         add("unread-id", "directory-id", "unread.txt", "unread provider bytes")
         failedReads += "unread-id"
         open()
         renameDirectory("old", "middle")
         renameDirectory("middle", "final")
         drain()
-        assertEquals("unread provider bytes", contents("middle/unread.txt"))
+        // The second rename names its source once the first has run, so the device's folder moves twice, with the
+        // file the open could not read inside it, instead of a second folder being made from the mirror.
+        assertEquals(null, entry("middle"))
+        assertEquals("unread provider bytes", contents("final/unread.txt"))
         assertEquals("baseline", contents("final/f.txt"))
-        createThenDelete("middle/unread.txt")
+        createThenDelete("final/unread.txt")
         drain()
-        assertEquals("unread provider bytes", contents("middle/unread.txt"), "the fallback moved an unread marker off its real provider path")
+        assertEquals("unread provider bytes", contents("final/unread.txt"), "the chained rename moved an unread marker off its real provider path")
         assertFalse("unread-id" in deleted)
     }
 
-    @Test fun `a superseded rename retains guards for its untouched provider directory`() {
+    /**
+     * `mv old destination; mv destination archive; mv other destination` inside one poll. The first rename is not
+     * given way to the third, which is onto the same name, because the second takes its result away from that name
+     * in between: given way, the device kept `old` with the file the open could not read, and `archive` was made from
+     * the copy without it. The guard on that file goes where the device's folder went.
+     */
+    @Test fun `a rename through a name another folder takes next retains guards at the provider path actually moved`() {
         add("unread-id", "directory-id", "unread.txt", "unread provider bytes")
         add("other-directory", "root", "other")
         add("other-file", "other-directory", "other.txt", "other bytes")
@@ -510,12 +519,13 @@ class SafPendingDirectoryRenameTest {
         engine.session.queue.clear()
         jobs.forEachIndexed { index, job -> engine.session.queue.offer(job.copy(timestamp = index.toLong())) }
         drain()
-        assertEquals("unread provider bytes", contents("old/unread.txt"))
+        assertEquals(null, entry("old"), "the device kept the folder under its first name")
+        assertEquals("unread provider bytes", contents("archive/unread.txt"))
         assertEquals("other bytes", contents("destination/other.txt"))
         assertEquals("baseline", contents("archive/f.txt"))
-        createThenDelete("old/unread.txt")
+        createThenDelete("archive/unread.txt")
         drain()
-        assertEquals("unread provider bytes", contents("old/unread.txt"), "a skipped rename must not strip the untouched provider guard")
+        assertEquals("unread provider bytes", contents("archive/unread.txt"), "the rename moved an unread marker off its real provider path")
         assertFalse("unread-id" in deleted)
     }
 
@@ -773,6 +783,54 @@ class SafPendingDirectoryRenameTest {
 
         assertEquals("foreign version", contents("new/f.txt"))
         assertTrue(written.isEmpty(), "an old captured URI must never receive the recreated path's bytes")
+    }
+
+    /**
+     * The device stored the renamed folder under another name, and the mirror could not follow because
+     * it already holds that name: the saves the rename carried stayed in the mirror under the name the
+     * person gave, and nothing said they had not reached the device.
+     */
+    @Test fun `a save carried by a rename the mirror cannot follow to the stored name is announced`() {
+        open()
+        local("a_b/retained.txt", "unique local copy")
+        rewriteNames = true
+        local("old/f.txt", "pending local save")
+        observe(FileObserver.MODIFY, "old/f.txt")
+        renameDirectory("old", "a:b")
+
+        drain()
+
+        assertEquals("unique local copy", File(mirror, "a_b/retained.txt").readText())
+        assertEquals("baseline", contents("a_b/f.txt"))
+        assertEquals(listOf("a:b/f.txt"), lost, "the save left inside the app was not announced, or the folder was")
+    }
+
+    /**
+     * A save held back because the device's version could not be read is tried at the new name once its
+     * folder is renamed, through the same guard: held again while that version still cannot be read, and
+     * sent with the version kept beside it once it can.
+     */
+    @Test fun `a save held for an unreadable device version follows its folder rename`() {
+        open()
+        foreignEdit()
+        failedReads += "file-id"
+        local("old/f.txt", "held local save")
+        observe(FileObserver.MODIFY, "old/f.txt")
+        drain()
+        assertTrue(written.isEmpty(), "setup failed: the save was not held back")
+
+        renameDirectory("old", "new")
+        drain()
+        assertTrue(written.isEmpty(), "the save went over a device version nothing could read")
+        failedReads.clear()
+        elapsed = 100_000
+        assertTrue(engine.retryHeldBack(WatchSession(mirror)), "the save was not tried again at the new name")
+
+        assertEquals("held local save", contents("new/f.txt"))
+        assertTrue(
+            File(mirror, "new").listFiles()!!.any { it.name.startsWith("f.txt.device-") && it.readText() == "foreign version" },
+            "the device's version was not kept beside the save",
+        )
     }
 
     @Test fun `normalization callbacks do not upload a renamed directory a second time`() {

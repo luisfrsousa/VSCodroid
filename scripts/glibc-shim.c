@@ -11,7 +11,8 @@
  * stdio family, everything ordinary. What is missing splits into three kinds,
  * and all three are small:
  *
- *   - renamed internals: __errno_location, __environ, __assert_fail
+ *   - renamed internals: __errno_location, __assert_fail, and the environment
+ *     under glibc's three names, which the stubs export (see __shim_environ)
  *   - the stat family, which glibc exports as versioned __xstat wrappers
  *     carrying a struct version glibc uses and Bionic does not
  *   - a few glibc-only conveniences: gnu_get_libc_version, __res_init
@@ -27,75 +28,21 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__ANDROID__) && !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
+#include <sys/random.h>
+#endif
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 /* glibc keeps errno behind a function; Bionic exposes __errno(). */
 int *__errno_location(void) { return __errno(); }
-
-/*
- * The environment, under all three names glibc exports.
- *
- * Bionic's libc exports `environ` only at its own LIBC version and does not
- * export `__environ` or `_environ` at all, so a glibc addon that asks libc.so.6
- * for them at GLIBC_2.17 fails to link even though the data is right there.
- * These are re-exported copies, filled from /proc/self/environ at load time.
- *
- * The ceiling: they are copies of the pointer, so an addon reading them after
- * the process has called setenv() sees the array as it was. Bionic reallocates
- * that array when it grows, and nothing here would notice. Fine for reading
- * configuration at startup, which is what these addons do; not a general
- * substitute for the real thing.
- */
-char **environ = 0;
-char **__environ = 0;
-char **_environ = 0;
-
-/*
- * These copies are built at load time from /proc/self/environ, which the
- * kernel maintains for every process, and not from Bionic's `environ`, which a
- * bare reference here is not guaranteed to reach: this library defines that
- * name itself.
- *
- * The ceiling: it is a snapshot. An addon reading it after the process calls
- * setenv() sees the environment as it was at load. That covers reading
- * configuration during initialisation, which is what these addons do with it,
- * and nothing more. Raising it would mean intercepting setenv, which is a much
- * larger promise than this file should make.
- */
-__attribute__((constructor)) static void init_environ(void) {
-    FILE *f = fopen("/proc/self/environ", "rb");
-    if (!f) return;
-
-    static char buf[64 * 1024];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    if (n == 0) return;
-    buf[n] = '\0';
-
-    size_t count = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (buf[i] == '\0') count++;
-    }
-
-    static char *slots[1024];
-    size_t used = 0;
-    for (size_t i = 0; i < n && used < (sizeof(slots) / sizeof(*slots)) - 1; ) {
-        slots[used++] = &buf[i];
-        while (i < n && buf[i] != '\0') i++;
-        i++;
-    }
-    slots[used] = 0;
-
-    environ = slots;
-    __environ = slots;
-    _environ = slots;
-}
 
 /*
  * The stat family. glibc's public stat() is a thin inline over __xstat(ver, ...),
@@ -141,6 +88,14 @@ void __assert_fail(const char *assertion, const char *file, unsigned line,
  * so that EOF (-1) indexes validly. The table is built once with the C locale,
  * which is what these addons run under anyway.
  *
+ * Each is built at load, not by whichever call comes first. A table published
+ * by a plain flag can be read by a second thread that sees the flag ahead of
+ * the entries, since arm64 does not order two plain stores. The release and
+ * acquire that publish each looked-up pointer further down are not enough for
+ * a table: two first callers would both fill it while a third reads it. A
+ * constructor is one writer, and it has returned before the loader lets
+ * anything that needs this library run.
+ *
  * The bit values are glibc's _ISbit(): bits 0-7 are shifted up a byte, bits
  * 8-11 down a byte, so the "obvious" hex guesses are wrong in both directions.
  * The first version of this table guessed, and got 5 of the 12 classes wrong -
@@ -161,35 +116,30 @@ void __assert_fail(const char *assertion, const char *file, unsigned line,
 #define SHIM_ISpunct  0x0004
 #define SHIM_ISalnum  0x0008
 
-static const unsigned short *ctype_b_table(void) {
-    static unsigned short table[384];
-    static const unsigned short *ptr;
-    if (!ptr) {
-        for (int c = 0; c < 256; c++) {
-            unsigned short f = 0;
-            if (c >= 'A' && c <= 'Z') f |= SHIM_ISupper | SHIM_ISalpha;
-            if (c >= 'a' && c <= 'z') f |= SHIM_ISlower | SHIM_ISalpha;
-            if (c >= '0' && c <= '9') f |= SHIM_ISdigit;
-            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
-                f |= SHIM_ISxdigit;
-            if (f & (SHIM_ISalpha | SHIM_ISdigit)) f |= SHIM_ISalnum;
-            if (c == ' ' || (c >= '\t' && c <= '\r')) f |= SHIM_ISspace;
-            if (c == ' ' || c == '\t') f |= SHIM_ISblank;
-            if (c < 32 || c == 127) f |= SHIM_IScntrl;
-            if (c >= 33 && c <= 126) {
-                f |= SHIM_ISgraph;
-                if (!(f & SHIM_ISalnum)) f |= SHIM_ISpunct;
-            }
-            if (c >= 32 && c <= 126) f |= SHIM_ISprint;
-            table[c + 128] = f;
+static unsigned short ctype_b_table[384];
+
+__attribute__((constructor(101))) static void build_ctype_b_table(void) {
+    for (int c = 0; c < 256; c++) {
+        unsigned short f = 0;
+        if (c >= 'A' && c <= 'Z') f |= SHIM_ISupper | SHIM_ISalpha;
+        if (c >= 'a' && c <= 'z') f |= SHIM_ISlower | SHIM_ISalpha;
+        if (c >= '0' && c <= '9') f |= SHIM_ISdigit;
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+            f |= SHIM_ISxdigit;
+        if (f & (SHIM_ISalpha | SHIM_ISdigit)) f |= SHIM_ISalnum;
+        if (c == ' ' || (c >= '\t' && c <= '\r')) f |= SHIM_ISspace;
+        if (c == ' ' || c == '\t') f |= SHIM_ISblank;
+        if (c < 32 || c == 127) f |= SHIM_IScntrl;
+        if (c >= 33 && c <= 126) {
+            f |= SHIM_ISgraph;
+            if (!(f & SHIM_ISalnum)) f |= SHIM_ISpunct;
         }
-        ptr = table + 128;
+        if (c >= 32 && c <= 126) f |= SHIM_ISprint;
+        ctype_b_table[c + 128] = f;
     }
-    return ptr;
 }
 const unsigned short **__ctype_b_loc(void) {
-    static const unsigned short *p;
-    p = ctype_b_table();
+    static const unsigned short *p = ctype_b_table + 128;
     return &p;
 }
 
@@ -206,29 +156,23 @@ const unsigned short **__ctype_b_loc(void) {
  * tables was compared against that dump and the rule below reproduces all of
  * them. None of 128..255 is a letter, so the case tests never fire there.
  */
-static const int *ctype_case_table(int want_upper) {
-    static int lower[384], upper[384];
-    static int built;
-    if (!built) {
-        for (int i = -128; i < 256; i++) {
-            int v = (i < -1) ? i + 256 : i;
-            lower[i + 128] = (v >= 'A' && v <= 'Z') ? v + 32 : v;
-            upper[i + 128] = (v >= 'a' && v <= 'z') ? v - 32 : v;
-        }
-        built = 1;
+static int ctype_lower_table[384], ctype_upper_table[384];
+
+__attribute__((constructor(101))) static void build_ctype_case_tables(void) {
+    for (int i = -128; i < 256; i++) {
+        int v = (i < -1) ? i + 256 : i;
+        ctype_lower_table[i + 128] = (v >= 'A' && v <= 'Z') ? v + 32 : v;
+        ctype_upper_table[i + 128] = (v >= 'a' && v <= 'z') ? v - 32 : v;
     }
-    return (want_upper ? upper : lower) + 128;
 }
 
 const int **__ctype_tolower_loc(void) {
-    static const int *p;
-    p = ctype_case_table(0);
+    static const int *p = ctype_lower_table + 128;
     return &p;
 }
 
 const int **__ctype_toupper_loc(void) {
-    static const int *p;
-    p = ctype_case_table(1);
+    static const int *p = ctype_upper_table + 128;
     return &p;
 }
 
@@ -304,18 +248,22 @@ int malloc_trim(size_t pad) { (void)pad; return mallopt(M_PURGE, 0); }
 #include <dlfcn.h>
 #include <link.h>
 
-static void *shim_libc;
-static void *shim_libdl;
-static void *shim_self;
+static _Atomic(void *) shim_libc;
+static _Atomic(void *) shim_libdl;
+static _Atomic(void *) shim_self;
 
 __attribute__((constructor(101))) static void shim_open_handles(void) {
-    shim_libc = dlopen("libc.so", RTLD_LAZY | RTLD_NOLOAD);
-    shim_libdl = dlopen("libdl.so", RTLD_LAZY | RTLD_NOLOAD);
-    shim_self = dlopen("libglibc-shim.so", RTLD_LAZY | RTLD_NOLOAD);
+    atomic_store_explicit(&shim_libc, dlopen("libc.so", RTLD_LAZY | RTLD_NOLOAD), memory_order_release);
+    atomic_store_explicit(&shim_libdl, dlopen("libdl.so", RTLD_LAZY | RTLD_NOLOAD), memory_order_release);
+    atomic_store_explicit(&shim_self, dlopen("libglibc-shim.so", RTLD_LAZY | RTLD_NOLOAD), memory_order_release);
 }
 
 void *__shim_resolve(const char *name) {
-    if (!shim_libc) shim_open_handles();
+    void *libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
+    if (!libc_handle) {
+        shim_open_handles();
+        libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
+    }
 
     /* The linker owns these; dlsym does not find them by name. */
     if (!__builtin_strcmp(name, "dlopen")) return (void *)&dlopen;
@@ -327,20 +275,22 @@ void *__shim_resolve(const char *name) {
 
     if (!__builtin_strcmp(name, "strerror_r")) return (void *)&__shim_strerror_r;
 
-    void *p = shim_libc ? dlsym(shim_libc, name) : 0;
-    if (!p && shim_libdl) p = dlsym(shim_libdl, name);
+    void *p = libc_handle ? dlsym(libc_handle, name) : 0;
+    void *libdl_handle = atomic_load_explicit(&shim_libdl, memory_order_acquire);
+    if (!p && libdl_handle) p = dlsym(libdl_handle, name);
     /* This library's own definitions, and they have to be asked for by handle.
      * RTLD_NEXT begins after the caller, and the caller is this file, so the
-     * twelve symbols that exist only here -- __errno_location, __ctype_b_loc,
-     * the __xstat family, bcmp, fcntl64 and the rest -- resolved to nothing and
+     * twelve symbols that exist only here (__errno_location, __ctype_b_loc,
+     * the __xstat family, bcmp, fcntl64 and the rest) resolved to nothing and
      * left their trampolines null. Measured, not deduced: instrumenting this
      * function showed every one of them taking the NONE branch while the addon
      * ran correctly anyway, because the addon binds to this library directly and
      * never reaches the trampoline. That made the null a landmine rather than a
-     * failure -- it fires the moment anything does reach the trampoline. Asking
+     * failure: it fires the moment anything does reach the trampoline. Asking
      * ourselves last of the three keeps Bionic's implementation preferred
      * wherever one exists. */
-    if (!p && shim_self) p = dlsym(shim_self, name);
+    void *self_handle = atomic_load_explicit(&shim_self, memory_order_acquire);
+    if (!p && self_handle) p = dlsym(self_handle, name);
     if (!p) p = dlsym(RTLD_NEXT, name);
     return p;
 }
@@ -348,9 +298,13 @@ void *__shim_resolve(const char *name) {
 /* glibc's XPG entry returns error numbers; older Bionic uses -1 and errno. */
 int __xpg_strerror_r(int code, char *buf, size_t len) {
     int saved_errno = errno;
-    if (!shim_libc) shim_open_handles();
-    int (*posix_strerror)(int, char *, size_t) = shim_libc
-        ? (int (*)(int, char *, size_t))dlsym(shim_libc, "strerror_r") : 0;
+    void *libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
+    if (!libc_handle) {
+        shim_open_handles();
+        libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
+    }
+    int (*posix_strerror)(int, char *, size_t) = libc_handle
+        ? (int (*)(int, char *, size_t))dlsym(libc_handle, "strerror_r") : 0;
     int result = posix_strerror ? posix_strerror(code, buf, len) : ENOSYS;
     if (posix_strerror && !glibc_errno_known(code)) result = EINVAL;
     else if (result < 0) result = errno;
@@ -363,15 +317,50 @@ int __xpg_strerror_r(int code, char *buf, size_t len) {
  * `environ` or `stdout` by name: they define those very names (versioned, at
  * default visibility), so the reference would bind to their own zeroed storage
  * and the constructor would copy NULL over NULL; measured with readelf, the
- * GLOB_DAT entries pointed at the stub's own .bss. This library does not define
- * `stdout` or its siblings, so from here those references reach Bionic's real
- * ones. It does define `environ` (the copies above), so `__shim_environ`
- * returns whichever definition the loader binds that name to.
+ * GLOB_DAT entries pointed at the stub's own .bss. This library defines none of
+ * those names, so from here the references reach Bionic's real ones.
+ *
+ * It must not define the environment's names either: Bionic's libc exports
+ * only `environ`, at its own LIBC version, and the stubs export all three at
+ * GLIBC_2.17. A definition here is preemptible, so a store to it goes through
+ * a GOT entry the loader binds to the first definition it finds, and Bionic's
+ * libc, loaded with the program, is searched before anything dlopen brings in
+ * (glibc searches in the same order, which is where test-native-shims.py shows
+ * the overwrite). An earlier version defined all three and filled them from
+ * /proc/self/environ at load, which wrote the environment the process was
+ * started with over the live one the first time a glibc addon loaded: every
+ * variable set since exec was gone and every one removed was back.
+ * build-glibc-shim.sh refuses a build that relocates any of the three by a
+ * bare name.
  */
-char **__shim_environ(void) { return environ; }
 FILE *__shim_stdin(void)  { return stdin; }
 FILE *__shim_stdout(void) { return stdout; }
 FILE *__shim_stderr(void) { return stderr; }
+
+/*
+ * The stubs are handed a copy of the environment, not Bionic's pointer. Each
+ * keeps what it is handed for the life of the process, and Bionic's setenv
+ * grows its array with reallocarray when a name is added (Android 10's libc.so
+ * does, read in its disassembly), which can free the block a kept pointer
+ * names. The strings are copied as well, so nothing a stub keeps depends on
+ * how Bionic manages its own memory.
+ *
+ * So an addon reading glibc's `environ` sees the environment as it was when
+ * its stub loaded, while getenv and setenv, forwarded to Bionic, see the live
+ * one. Reading the array races a concurrent setenv exactly as getenv does; the
+ * copy stops at the count it allocated for, or at the first NULL, whichever
+ * comes first, and a failed allocation leaves it shorter rather than unended.
+ */
+char **__shim_environ(void) {
+    size_t count = 0;
+    while (environ && environ[count]) count++;
+    char **copy = calloc(count + 1, sizeof(*copy));
+    if (!copy) return environ;
+    for (size_t i = 0; i < count && environ && environ[i]; i++) {
+        if (!(copy[i] = strdup(environ[i]))) break;
+    }
+    return copy;
+}
 
 /*
  * The last few glibc keeps and Bionic does not.
@@ -454,27 +443,33 @@ int pidfd_spawnp(int *pidfd, const char *file, const void *facts,
  */
 int posix_spawn_file_actions_addchdir(posix_spawn_file_actions_t *acts,
                                       const char *path) {
-    static int (*real)(posix_spawn_file_actions_t *, const char *);
-    static int looked_up;
+    typedef int (*addchdir_fn)(posix_spawn_file_actions_t *, const char *);
+    /* 0 = unresolved, 1 = absent in Bionic, otherwise the resolved function address. */
+    static _Atomic(uintptr_t) cached = 0;
 
-    if (!looked_up) {
-        if (!shim_libc) shim_open_handles();
-        if (shim_libc) {
-            *(void **)&real = dlsym(shim_libc, "posix_spawn_file_actions_addchdir_np");
+    uintptr_t addr = atomic_load_explicit(&cached, memory_order_acquire);
+    if (addr == 0) {
+        void *libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
+        if (!libc_handle) {
+            shim_open_handles();
+            libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
         }
-        looked_up = 1;
+        void *sym = libc_handle ? dlsym(libc_handle, "posix_spawn_file_actions_addchdir_np") : 0;
+        addr = sym ? (uintptr_t)sym : (uintptr_t)1;
+        atomic_store_explicit(&cached, addr, memory_order_release);
     }
 
-    if (!real) return ENOSYS;
-    return real(acts, path);
+    if (addr == (uintptr_t)1) return ENOSYS;
+    return ((addchdir_fn)addr)(acts, path);
 }
 
 /*
  * copy_file_range, which Bionic gained at API 34.
  *
  * This one is not a symbol Bionic lacks, it is a symbol Bionic lacks *below the
- * minimum this app supports*. minSdk is 30, and the NDK's stub libc for 30, 33,
- * 34 and 35 puts the dividing line at 34: absent at 30 and at 33, present at 34.
+ * minimum this app supports*. minSdk is 29, and the NDK's stub libc for 29, 30,
+ * 33, 34 and 35 puts the dividing line at 34: absent at 29, 30 and 33, present
+ * at 34.
  * An addon in the shipped tree imports it, so on an Android 13 device, and on
  * every older one the app supports, the forwarder resolved to NULL and aborted
  * the process the first time a file was copied -- while every emulator running
@@ -535,7 +530,11 @@ static ssize_t copy_file_range_fallback(int fd_in, off64_t *off_in, int fd_out,
                 ? pwrite(fd_out, buf + put, (size_t)(got - put),
                          *off_out + (off64_t)(total + (size_t)put))
                 : write(fd_out, buf + put, (size_t)(got - put));
-            if (n < 0) { failed = 1; break; }
+            if (n <= 0) {
+                if (n == 0) errno = EIO;
+                failed = 1;
+                break;
+            }
             put += n;
         }
         total += (size_t)put;
@@ -544,12 +543,17 @@ static ssize_t copy_file_range_fallback(int fd_in, off64_t *off_in, int fd_out,
              * only `put` were copied, so fd_in now points past the data still
              * owed. The real call leaves it advanced by exactly what it copied,
              * and this function's own contract tells callers to loop on a short
-             * count -- so without the rewind that loop resumes past the gap and
+             * count, so without the rewind that loop resumes past the gap and
              * the difference is data silently dropped. Measured against the
              * kernel with a write ceiling: it left fd_in at 20000, this left it
              * at 32768. Only the read() path needs it; pread() never moved the
-             * descriptor. */
-            if (!off_in) lseek(fd_in, -(off_t)(got - put), SEEK_CUR);
+             * descriptor. Save and restore errno so a failing rewind cannot
+             * mask the write error that stopped the copy. */
+            if (!off_in) {
+                int saved_errno = errno;
+                (void)lseek(fd_in, -(off_t)(got - put), SEEK_CUR);
+                errno = saved_errno;
+            }
             break;
         }
         if (failed) break;
@@ -563,19 +567,86 @@ static ssize_t copy_file_range_fallback(int fd_in, off64_t *off_in, int fd_out,
 
 ssize_t copy_file_range(int fd_in, off64_t *off_in, int fd_out, off64_t *off_out,
                         size_t len, unsigned flags) {
-    static ssize_t (*real)(int, off64_t *, int, off64_t *, size_t, unsigned);
-    static int looked_up;
+    typedef ssize_t (*copy_file_range_fn)(int, off64_t *, int, off64_t *, size_t, unsigned);
+    /* 0 = unresolved, 1 = absent in Bionic, otherwise the resolved function address. */
+    static _Atomic(uintptr_t) cached = 0;
 
-    if (!looked_up) {
-        if (!shim_libc) shim_open_handles();
-        if (shim_libc) {
-            *(void **)&real = dlsym(shim_libc, "copy_file_range");
+    uintptr_t addr = atomic_load_explicit(&cached, memory_order_acquire);
+    if (addr == 0) {
+        void *libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
+        if (!libc_handle) {
+            shim_open_handles();
+            libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
         }
-        looked_up = 1;
+        void *sym = libc_handle ? dlsym(libc_handle, "copy_file_range") : 0;
+        addr = sym ? (uintptr_t)sym : (uintptr_t)1;
+        atomic_store_explicit(&cached, addr, memory_order_release);
     }
 
-    if (real) return real(fd_in, off_in, fd_out, off_out, len, flags);
+    if (addr != (uintptr_t)1) return ((copy_file_range_fn)addr)(fd_in, off_in, fd_out, off_out, len, flags);
     return copy_file_range_fallback(fd_in, off_in, fd_out, off_out, len, flags);
+}
+
+/*
+ * statx, which Bionic gained at API 30.
+ *
+ * The real one is used wherever it exists, looked up in Bionic's libc the way
+ * copy_file_range is above, so Android 11 and later get exactly the call they
+ * always got however an addon came to bind this name.
+ *
+ * On Android 10 there is nothing to forward to: libc has no such symbol, and
+ * the lists that release builds its app seccomp filter from do not name the
+ * system call either (read in bionic at android-10.0.0_r1, not run), so a raw
+ * syscall is not a fallback. The answer is built from fstatat, which is what
+ * glibc does on a kernel without statx.
+ *
+ * Birth time is the one field fstatat cannot supply, and stx_mask says so by
+ * naming the basic set only; callers are required to read the mask.
+ */
+int statx(int dirfd, const char *path, int flags, unsigned mask, struct statx *out) {
+    typedef int (*statx_fn)(int, const char *, int, unsigned, struct statx *);
+    /* 0 = unresolved, 1 = absent in Bionic, otherwise the resolved function address. */
+    static _Atomic(uintptr_t) cached = 0;
+
+    uintptr_t addr = atomic_load_explicit(&cached, memory_order_acquire);
+    if (addr == 0) {
+        void *libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
+        if (!libc_handle) {
+            shim_open_handles();
+            libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
+        }
+        void *sym = libc_handle ? dlsym(libc_handle, "statx") : 0;
+        addr = sym ? (uintptr_t)sym : (uintptr_t)1;
+        atomic_store_explicit(&cached, addr, memory_order_release);
+    }
+    if (addr != (uintptr_t)1) return ((statx_fn)addr)(dirfd, path, flags, mask, out);
+
+    struct stat st;
+    /* The sync bits steer a network filesystem and mean nothing to fstatat,
+     * which rejects flags it does not know. */
+    if (fstatat(dirfd, path, &st, flags & ~AT_STATX_SYNC_TYPE) != 0) return -1;
+
+    memset(out, 0, sizeof(*out));
+    out->stx_mask = STATX_BASIC_STATS;
+    out->stx_blksize = (uint32_t)st.st_blksize;
+    out->stx_nlink = (uint32_t)st.st_nlink;
+    out->stx_uid = st.st_uid;
+    out->stx_gid = st.st_gid;
+    out->stx_mode = (uint16_t)st.st_mode;
+    out->stx_ino = st.st_ino;
+    out->stx_size = (uint64_t)st.st_size;
+    out->stx_blocks = (uint64_t)st.st_blocks;
+    out->stx_atime.tv_sec = st.st_atim.tv_sec;
+    out->stx_atime.tv_nsec = (uint32_t)st.st_atim.tv_nsec;
+    out->stx_mtime.tv_sec = st.st_mtim.tv_sec;
+    out->stx_mtime.tv_nsec = (uint32_t)st.st_mtim.tv_nsec;
+    out->stx_ctime.tv_sec = st.st_ctim.tv_sec;
+    out->stx_ctime.tv_nsec = (uint32_t)st.st_ctim.tv_nsec;
+    out->stx_rdev_major = major(st.st_rdev);
+    out->stx_rdev_minor = minor(st.st_rdev);
+    out->stx_dev_major = major(st.st_dev);
+    out->stx_dev_minor = minor(st.st_dev);
+    return 0;
 }
 
 /* ------------------------------------------------------------------------
@@ -929,20 +1000,107 @@ __attribute__((noreturn)) void __shim_untranslated(const char *name) {
 }
 
 /*
+ * The unwinder entry points an addon imports from libgcc_s.
+ *
+ * Bionic's libc exports them from API 30, and each of these hands straight to
+ * Bionic's wherever it exists, so Android 11 and later run the unwinder they
+ * always ran however an addon came to bind the name. Every one takes at most
+ * three machine words and returns at most one, which on AArch64 is the same
+ * call whatever the C types are, so one shape forwards them all.
+ *
+ * On Android 10 arm64 libc exports none, and these answer only as far as they
+ * can be reached: no addon in the tree imports _Unwind_RaiseException, so
+ * nothing starts an unwind, which leaves the backtrace walk, and that reports
+ * an empty stack. The rest take a context only a walk or a raise can hand out,
+ * and name themselves if that ever stops being true.
+ *
+ * The cost is that a glibc addon gets no backtrace on Android 10. The NDK's
+ * libunwind belongs here once an addon raises or a trace from one is wanted.
+ */
+#define SHIM_URC_END_OF_STACK 5
+
+typedef uintptr_t (*shim_unwind_fn)(uintptr_t, uintptr_t, uintptr_t);
+
+static shim_unwind_fn shim_bionic_unwinder(const char *name) {
+    void *libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
+    if (!libc_handle) {
+        shim_open_handles();
+        libc_handle = atomic_load_explicit(&shim_libc, memory_order_acquire);
+    }
+    return libc_handle ? (shim_unwind_fn)dlsym(libc_handle, name) : 0;
+}
+
+__attribute__((noreturn)) static void shim_no_unwinder(const char *name) {
+    __android_log_print(ANDROID_LOG_FATAL, "glibc-shim",
+                        "%s was called, and Android 10 has no unwinder to answer it", name);
+    abort();
+}
+
+/* 0 = unresolved, 1 = absent in Bionic, otherwise the resolved function address. */
+#define SHIM_UNWINDER(name, without)                                           \
+    uintptr_t name(uintptr_t a, uintptr_t b, uintptr_t c) {                    \
+        static _Atomic(uintptr_t) cached = 0;                                  \
+        uintptr_t addr = atomic_load_explicit(&cached, memory_order_acquire);  \
+        if (addr == 0) {                                                       \
+            shim_unwind_fn sym = shim_bionic_unwinder(#name);                  \
+            addr = sym ? (uintptr_t)sym : (uintptr_t)1;                        \
+            atomic_store_explicit(&cached, addr, memory_order_release);        \
+        }                                                                      \
+        if (addr != (uintptr_t)1) return ((shim_unwind_fn)addr)(a, b, c);      \
+        without;                                                               \
+    }
+SHIM_UNWINDER(_Unwind_Backtrace, return SHIM_URC_END_OF_STACK)
+SHIM_UNWINDER(_Unwind_FindEnclosingFunction, return 0)
+SHIM_UNWINDER(_Unwind_GetCFA, shim_no_unwinder("_Unwind_GetCFA"))
+SHIM_UNWINDER(_Unwind_GetDataRelBase, shim_no_unwinder("_Unwind_GetDataRelBase"))
+SHIM_UNWINDER(_Unwind_GetIP, shim_no_unwinder("_Unwind_GetIP"))
+SHIM_UNWINDER(_Unwind_GetIPInfo, shim_no_unwinder("_Unwind_GetIPInfo"))
+SHIM_UNWINDER(_Unwind_GetLanguageSpecificData, shim_no_unwinder("_Unwind_GetLanguageSpecificData"))
+SHIM_UNWINDER(_Unwind_GetRegionStart, shim_no_unwinder("_Unwind_GetRegionStart"))
+SHIM_UNWINDER(_Unwind_GetTextRelBase, shim_no_unwinder("_Unwind_GetTextRelBase"))
+SHIM_UNWINDER(_Unwind_Resume, shim_no_unwinder("_Unwind_Resume"))
+SHIM_UNWINDER(_Unwind_SetGR, shim_no_unwinder("_Unwind_SetGR"))
+SHIM_UNWINDER(_Unwind_SetIP, shim_no_unwinder("_Unwind_SetIP"))
+
+/*
  * A stack-protector canary for objects that import one. Bionic keeps its own
  * private to libc, so this is a separate value; that is harmless, because the
- * check compares the prologue's copy against this same variable. It only has to
- * be non-zero and not derivable from the file.
+ * check compares the prologue's copy against this same variable. Initialized
+ * once via an atomic compare-exchange from OS entropy (never stdio fopen), with
+ * byte 0 masked to 0x00 so C-string over-reads cannot leak the canary.
  */
 unsigned long __shim_stack_guard(void) {
-    static unsigned long value;
-    if (!value) {
-        FILE *f = fopen("/dev/urandom", "rb");
-        if (f) {
-            if (fread(&value, sizeof(value), 1, f) != 1) value = 0;
-            fclose(f);
+    static _Atomic(unsigned long) guard = 0;
+    unsigned long current = atomic_load_explicit(&guard, memory_order_acquire);
+    if (current != 0) return current;
+
+    unsigned long candidate = 0;
+#if defined(__ANDROID__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&candidate, sizeof(candidate));
+#else
+    size_t got = 0;
+    while (got < sizeof(candidate)) {
+        ssize_t n = getrandom((unsigned char *)&candidate + got, sizeof(candidate) - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            candidate = 0;
+            break;
         }
-        if (!value) value = 0xff0a000000000000UL;  /* glibc's own fallback shape */
+        if (n == 0) {
+            candidate = 0;
+            break;
+        }
+        got += (size_t)n;
     }
-    return value;
+#endif
+    candidate &= ~(unsigned long)0xFF;
+    if (candidate == 0) candidate = 0xff0a000000000000UL;  /* glibc's own fallback shape */
+
+    unsigned long expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &guard, &expected, candidate,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return candidate;
+    }
+    return expected;
 }

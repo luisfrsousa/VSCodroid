@@ -2,6 +2,7 @@ package com.vscodroid.util
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.system.Os
 import com.vscodroid.setup.ToolchainManager
 import java.io.File
@@ -109,13 +110,17 @@ object Environment {
             "PATH" to path,
             "LD_LIBRARY_PATH" to "$nativeLibDir:$filesDir/usr/lib",
             // What the exec interceptor reads to tell the app's own paths from
-            // the system's, once a terminal preloads it (see
-            // [getExecPreloadPath]). Inert until then: no bundled ELF reads any
-            // of these, so they change nothing for the server, the extension
-            // host or a language server. They sit here rather than beside
-            // LD_PRELOAD in the terminal setting because this map is the base of
-            // every terminal, task and extension spawn, so the day the preload
-            // is widened past the terminal it is one row and no settings edit.
+            // the system's, once something preloads it (see
+            // [getExecPreloadPath]): a terminal, or a program under the data
+            // directory that the extension host starts through the linker,
+            // which platform-fix.js hands the interceptor per call (never a
+            // command run in a shell; it finds the library under
+            // TERMUX__PREFIX, and copies these rows into a call's own
+            // environment that leaves them out). Inert until then: no bundled
+            // ELF reads any of these, so they change nothing for the server,
+            // the extension host or a language server. They sit here rather
+            // than beside LD_PRELOAD in the terminal setting because this map is
+            // the base of every terminal, task and extension spawn.
             //
             // Both data-dir spellings are load-bearing. The interceptor decides
             // from these which files are the app's, and the kernel reports the
@@ -126,8 +131,10 @@ object Environment {
             //
             // LD_PRELOAD itself is deliberately NOT here. It reaches terminals
             // and tasks through terminal.integrated.env.linux, which is where
-            // the interception has been measured; from this map it would load
-            // under node itself and everything node forks, which has not.
+            // the interception has been measured, and the extension host's
+            // routed starts through platform-fix.js, in a copy of each call's
+            // environment; from this map it would load under node itself and
+            // everything node forks, which has not been measured.
             // ExecPreloadEnvTest pins that absence.
             // The fallback is filesDir's parent, the same directory on a device;
             // JVM fixtures built from a bare ApplicationInfo() may leave dataDir
@@ -193,7 +200,21 @@ object Environment {
             "PYTHONPYCACHEPREFIX" to "$cacheDir/pycache",
             "GIT_EXEC_PATH" to "$filesDir/usr/lib/git-core",
             "GIT_TEMPLATE_DIR" to "$filesDir/usr/share/git-core/templates",
-            "GIT_SSH_COMMAND" to "$nativeLibDir/libssh.so -F $homeDir/.ssh/config",
+            "GIT_CONFIG_SYSTEM" to "$filesDir/usr/etc/gitconfig",
+            // The config is chosen when ssh runs, not here: this map is built once when the
+            // server starts and every terminal and task inherits it, while ~/.ssh/config can
+            // be deleted, or be a link into a dotfiles folder that goes away and comes back.
+            // ssh refuses a -F it cannot open ("Can't open user config file", exit 255), and
+            // naming the file unconditionally failed every clone, fetch and push over ssh
+            // for as long as it could not be read. Without it ssh gets that config's own
+            // settings ([sshDefaults]); run bare it would find no key. git runs the value
+            // with `sh -c` and appends its arguments, so the choice is a substitution that
+            // prints the options, and the value only works through a shell. Word splitting
+            // keeps the paths whole because this app's data paths hold no blank and no glob
+            // character, which the fixed -F path before this relied on as well.
+            "GIT_SSH_COMMAND" to "$nativeLibDir/libssh.so \$(if [ -r $homeDir/.ssh/config ]; " +
+                "then echo -F $homeDir/.ssh/config; " +
+                "else echo ${sshDefaults(homeDir).joinToString(" ") { (key, value) -> "-o $key=$value" }}; fi)",
             // Directory lookup must not restore roots excluded from the bundle.
             "GIT_SSL_CAPATH" to "$filesDir/usr/etc/tls",
             // The bundle file curl actually reads. Its Termux build looks for
@@ -251,6 +272,12 @@ object Environment {
             // server.log). The file this names is written on every launch by
             // FirstRunSetup.setupOpensslConfig, beside the CA bundle above.
             "OPENSSL_CONF" to "$filesDir/usr/etc/tls/openssl.cnf",
+            // Where libcrypto looks for a provider module, for the same reason: the
+            // directory compiled into it is Termux's. The legacy provider is the one
+            // module shipped (download-termux-tools.sh). Nothing loads it unless asked:
+            // Python's cryptography asks at import and warns when it is missing, and
+            // an old PKCS#12 file needs its RC2.
+            "OPENSSL_MODULES" to "$filesDir/usr/lib/ossl-modules",
             "NPM_CONFIG_PREFIX" to "$filesDir/usr",
             "NPM_CONFIG_CACHE" to "$cacheDir/npm-cache",
             // Beside npm's, for the same reason: a cache Clear Caches can empty and
@@ -333,12 +360,13 @@ object Environment {
      * the user's work on shared storage.
      *
      * It used to be `getExternalFilesDir(null)/projects` for everyone, chosen so
-     * that a file manager could reach the code. That reachability is gone:
-     * Android 11 closed `Android/data` to other apps and to the system Files
-     * app, and minSdk here is 30, which is that release, so no supported device
-     * has it. A few routes
+     * that a file manager could reach the code. That reachability is gone from
+     * Android 11, which closed `Android/data` to other apps and to the system
+     * Files app. A few routes
      * remain (MTP over USB, some OEM managers), which is how the folder gets
-     * deleted from outside at all, but nothing a user can rely on.
+     * deleted from outside at all, but nothing a user can rely on. Android 10,
+     * the oldest release this installs on, did not close it, and is answered
+     * separately in [projectsDirFor].
      *
      * What did not go away is the filesystem. Shared storage is served through
      * FUSE, which does not implement `symlink(2)` at all, so every symlink an
@@ -357,20 +385,62 @@ object Environment {
      * answer that moved under an existing install would leave every terminal
      * starting somewhere the editor is not. Moving the user's own files is not
      * something to do behind their back either. The directory's own existence is
-     * the record, because nothing creates it any more: a fresh install never has
-     * one and an install that does can only have got it from a release where it
-     * was the default.
+     * the record, because nothing in the app creates it any more: a fresh install
+     * never has one and an install that does got it from a release where it was
+     * the default, or from something else that can write there while the phone is
+     * still on Android 10 (see [projectsDirFor], where the `~/projects` link of an
+     * install that works in the internal folder settles that case).
      *
      * Clear Data still wipes whichever of the two is in use, and work that has to
      * stay reachable from outside the app still belongs in a folder opened
      * through the SAF picker. Neither of those changed with the location.
      */
-    fun getProjectsDir(context: Context): String {
+    fun getProjectsDir(context: Context): String =
+        projectsDirFor(context, Build.VERSION.SDK_INT)
+
+    /**
+     * [getProjectsDir] for a named release, which is what lets a test ask about
+     * Android 10.
+     *
+     * There the shared location is never the answer. Android 10 still lets any
+     * app holding the storage permission, and the Files app, create and write
+     * under `Android/data/<this package>`, and no install on it can have a
+     * shared-storage workspace of its own: the app did not install there while
+     * that was the default. So a `projects` directory found there was put there
+     * by something else, and answering with it would move the default workspace
+     * onto storage that something else reads and writes.
+     */
+    internal fun projectsDirFor(context: Context, sdkInt: Int): String {
         val filesDir = context.filesDir.absolutePath
         val internal = "$filesDir/projects"
-        val externalDir = context.getExternalFilesDir(null) ?: return internal
+        if (sdkInt == Build.VERSION_CODES.Q) return internal
+        // `~/projects`, which is written beside the folder and outlives it, so its target is the
+        // record of which folder this install uses; a relative link is read from `~`. Os.readlink
+        // throws off a device and on anything that is not a link, and both mean the same thing
+        // here: no such record. Read only by the answers below that need it. Only a link to a folder
+        // called `projects` is a record: the folder is a root the webview serves as a whole, so a link
+        // something re-pointed at `~` or at a folder of keys must not become the answer. The name is
+        // read as written and one link deep, so a `projects` inside a folder of keys, or one that is
+        // itself a link to one, still passes; publishedResourceRoots leaves such a folder unserved.
+        val link by lazy {
+            runCatching {
+                File("$filesDir/home").toPath().resolve(Os.readlink("$filesDir/home/projects")).normalize().toString()
+            }.getOrNull()?.takeIf { File(it).name == "projects" }
+        }
+        // A launch that cannot see shared storage knows nothing new about where the install works,
+        // so the record answers. Answering internal made that folder and pointed the link at it,
+        // which is how an Android 10 install is recognised below, so an install working on shared
+        // storage was moved onto an empty folder for good.
+        val externalDir = context.getExternalFilesDir(null) ?: return link ?: internal
         val legacy = File(externalDir, "projects")
-        if (legacy.isDirectory) return legacy.absolutePath
+        if (legacy.isDirectory) {
+            // Something else can make this folder while the phone is still on Android 10 (see above),
+            // and it is there when an update takes the phone to 11 or later. An install that has been
+            // working in the internal folder says so in its `~/projects` link and is not moved by it,
+            // also while that folder is missing: ensureProjectsDir() makes it again. Read only when the
+            // folder on shared storage exists, so an install with none still costs one stat.
+            return if (link == internal) internal else legacy.absolutePath
+        }
         // Answered before the link is read, so the ordinary case costs one stat
         // and no syscall: once either directory is there, that is the answer.
         if (File(internal).isDirectory) return internal
@@ -379,12 +449,8 @@ object Environment {
         // storage directory, which is what ensureProjectsDir() exists to repair.
         // Telling those apart matters, because answering "internal" for the
         // second would move an existing install's workspace on the strength of a
-        // deletion, with `.bashrc` still exporting the old path. `~/projects` is
-        // written beside the directory and outlives it, so its target is the
-        // record of which one this install has been using. Os.readlink throws off
-        // a device and on anything that is not a link, and both mean the same
-        // thing here: no such record.
-        val link = runCatching { Os.readlink("$filesDir/home/projects") }.getOrNull()
+        // deletion, with `.bashrc` still exporting the old path. The link tells
+        // them apart.
         return if (link == legacy.absolutePath) legacy.absolutePath else internal
     }
 
@@ -402,6 +468,21 @@ object Environment {
      */
     fun getSshDir(context: Context): String =
         "${getHomeDir(context)}/.ssh"
+
+    /**
+     * The settings of the `~/.ssh/config` this app writes, as keyword and value, every path absolute.
+     *
+     * The bundled OpenSSH is Termux's and finds `~` at the home its build compiled in, not at [homeDir], so
+     * run without them it looks for the key where none is and cannot save `known_hosts`. One list for the
+     * file setup writes and for the options `GIT_SSH_COMMAND` gives ssh when that file cannot be read, so
+     * the two say the same.
+     */
+    fun sshDefaults(homeDir: String): List<Pair<String, String>> = listOf(
+        "StrictHostKeyChecking" to "accept-new",
+        "IdentityFile" to "$homeDir/.ssh/id_ed25519",
+        "ServerAliveInterval" to "60",
+        "UserKnownHostsFile" to "$homeDir/.ssh/known_hosts",
+    )
 
     fun getUserDataDir(context: Context): String =
         "${context.filesDir}/home/.vscodroid"
@@ -532,6 +613,14 @@ object Environment {
     fun getTrampolinePath(context: Context): String =
         "${context.applicationInfo.nativeLibraryDir}/libexec-trampoline.so"
 
+    /**
+     * The program that moves an entry to a name only while that name is free, built by
+     * `scripts/build-move-noreplace.sh` into `jniLibs/arm64-v8a`; `storage/ExclusiveMove.kt`
+     * runs it and says why it has to be a program.
+     */
+    fun getMoveHelperPath(context: Context): String =
+        "${context.applicationInfo.nativeLibraryDir}/libmove-noreplace.so"
+
     fun getExtensionsDir(context: Context): String =
         "${context.filesDir}/home/.vscodroid/extensions"
 
@@ -581,7 +670,10 @@ object Environment {
 
     /**
      * The exec interceptor a terminal preloads, and the one LD_PRELOAD value
-     * that can be written into a setting.
+     * that can be written into a setting. `platform-fix.js` finds the same file
+     * as `TERMUX__PREFIX/lib/libtermux-exec.so` for the starts of the extension
+     * host it hands the interceptor (`ExecPreloadEnvTest` runs it against this
+     * path).
      *
      * It is a Bionic library that catches every exec a shell makes and starts a
      * file under filesDir, which SELinux refuses to execve, through

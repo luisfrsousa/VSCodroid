@@ -341,9 +341,9 @@ class StartCommandTest {
     }
 
     @Test
-    fun `a refused promotion stands the hold down rather than holding nothing`() {
+    fun `a refused promotion refuses the hold rather than standing down a server start`() {
         assertEquals(
-            StartCommand.STAND_DOWN,
+            StartCommand.HOLD_REFUSED,
             startCommand(NodeService.ACTION_HOLD, serviceRunning = false, promote = promoting(false)),
         )
         assertEquals(1, promotions, "the refusal has to be the promotion's own answer")
@@ -554,6 +554,26 @@ class ForegroundPromotionCallSiteTest {
             body.contains("BigTextStyle"),
             "a long card line has to be given a style or the user sees the first " +
                 "line of it and nothing else:\n$body",
+        )
+    }
+
+    @Test
+    fun `setup's card carries no Stop`() {
+        // NotificationCompat needs Android, so this reads the builder, as the case above
+        // does. No server runs behind setup's card, and its Stop ran the whole stop:
+        // the service left the foreground and stopped itself in the middle of the
+        // unpack, taking away the hold setup takes against the low-memory killer.
+        // NodeServiceStopTest holds which card asks for the action; this holds that
+        // the builder obeys.
+        val card = bodyOf("private fun createNotification(")
+        val guard = card.indexOf("if (offersStop)")
+        assertTrue(
+            guard >= 0 && card.indexOf("addAction(") > guard,
+            "the Stop action is added whatever card is being built:\n$card",
+        )
+        assertTrue(
+            bodyOf("private fun promoteToForeground(").contains("offersStop = false"),
+            "setup's card is built with the Stop action",
         )
     }
 

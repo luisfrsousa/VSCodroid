@@ -27,13 +27,15 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
-OUT_DIR="${OUT_DIR:-$ROOT_DIR/android/app/src/main/jniLibs/arm64-v8a}"
+# Movable through a name of this script's own, never a generic OUT_DIR a shell
+# may have exported for something else.
+OUT_DIR="${TRAMPOLINE_OUT_DIR:-$ROOT_DIR/android/app/src/main/jniLibs/arm64-v8a}"
 OUT="$OUT_DIR/libexec-trampoline.so"
 
 TARGET=aarch64-linux-android
 # The app's minSdk, so the compiler refuses a libc call the oldest supported
 # device does not have.
-API=30
+API=29
 
 echo "=== toolchain execution trampoline ==="
 

@@ -69,6 +69,7 @@ class EditorShutdownTest {
         manager = ProcessManager(context)
         set("procDir", File(temp, "proc"))
         manager.killRecordedProcess = { killed += it }
+        manager.editorsDieOfTheirSigterm(File(temp, "proc"))
         startFixture()
     }
 
@@ -122,10 +123,155 @@ class EditorShutdownTest {
 
     @Test
     fun `a cooperative bootstrap leaves the recorded editor alone`() {
+        // What server.js leaves when it answers the signal: its child has exited and the
+        // child's exit handler deleted the note before the bootstrap left.
+        record(8123)
+        bootstrap(alive = true, exits = true) {
+            assertTrue(note.delete())
+            assertTrue(File(temp, "proc/8123").deleteRecursively())
+        }
+        manager.stopServer()
+        assertTrue(killed.isEmpty())
+    }
+
+    @Test
+    fun `a bootstrap that leaves its note behind has its editor reaped`() {
+        // A bootstrap killed by the stop's signal before it had a handler forwarded
+        // nothing: it exits within the wait, and its note and child are both still there.
+        val owner = runId
+        val events = mutableListOf<String>()
+        every { EditorGateway.instance.withdrawBackend(any()) } answers { events += "withdraw ${firstArg<String>()}" }
+        manager.killRecordedProcess = { events += "kill $it" }
         record(8123)
         bootstrap(alive = true, exits = true)
         manager.stopServer()
-        assertTrue(killed.isEmpty())
+        assertEquals(listOf("withdraw $owner", "kill 8123"), events, "the run's routing must go before its editor")
+        assertFalse(note.exists())
+    }
+
+    @Test
+    fun `a reap asks the editor to leave with SIGTERM and does not kill one that left`() {
+        val signals = mutableListOf<String>()
+        record(8123)
+        manager.terminateRecordedProcess = {
+            signals += "TERM $it"
+            File(temp, "proc/$it").deleteRecursively()
+        }
+        manager.killRecordedProcess = { signals += "KILL $it" }
+
+        manager.stopServer()
+
+        assertEquals(listOf("TERM 8123"), signals)
+    }
+
+    @Test
+    fun `an editor that outlives its SIGTERM is killed once the bounded wait has run`() {
+        val signals = mutableListOf<String>()
+        record(8123)
+        manager.terminateRecordedProcess = { signals += "TERM $it" }
+        manager.killRecordedProcess = { signals += "KILL $it" }
+
+        val started = System.nanoTime()
+        manager.stopServer()
+        val waited = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+
+        assertEquals(listOf("TERM 8123", "KILL 8123"), signals)
+        assertTrue(waited >= REAP_TERM_GRACE_MS, "killed after $waited ms, before the editor's handler had its time")
+        assertTrue(waited < REAP_TERM_GRACE_MS + 2_000, "the wait for a terminated editor took $waited ms")
+    }
+
+    @Test
+    fun `a pid that stops being the editor during the wait is not killed`() {
+        val signals = mutableListOf<String>()
+        record(8123)
+        manager.terminateRecordedProcess = {
+            signals += "TERM $it"
+            File(temp, "proc/$it/cmdline").writeText("/bin/sh\u0000")
+        }
+        manager.killRecordedProcess = { signals += "KILL $it" }
+
+        manager.stopServer()
+
+        assertEquals(listOf("TERM 8123"), signals)
+    }
+
+    @Test
+    fun `a pid given to an editor of another run during the wait is not killed`() {
+        val signals = mutableListOf<String>()
+        record(8123)
+        manager.terminateRecordedProcess = {
+            signals += "TERM $it"
+            File(temp, "proc/$it/environ").writeText("VSCODROID_SERVER_RUN_ID=another-run\u0000")
+        }
+        manager.killRecordedProcess = { signals += "KILL $it" }
+
+        manager.stopServer()
+
+        assertEquals(listOf("TERM 8123"), signals)
+    }
+
+    @Test
+    fun `an unrecorded editor given to another run after the scan gets no signal`() {
+        // The signals go out once the whole scan is done, so a pid it found can have been
+        // freed and given to an editor of another run by the time its turn comes.
+        val signals = mutableListOf<String>()
+        val owner = runId
+        manager.terminateRecordedProcess = {
+            signals += "TERM $it"
+            File(temp, "proc/${if (it == 8123) 8124 else 8123}").takeIf { dir -> dir.isDirectory }
+                ?.let { dir -> File(dir, "environ").writeText("VSCODROID_SERVER_RUN_ID=another-run\u0000") }
+            File(temp, "proc/$it").deleteRecursively()
+        }
+        manager.killRecordedProcess = { signals += "KILL $it" }
+        bootstrap(alive = true, exits = true) {
+            unrecordedChild(8123, owner)
+            unrecordedChild(8124, owner)
+        }
+
+        manager.stopServer()
+
+        assertEquals(1, signals.size, "signalled: $signals")
+        assertTrue(signals.single().startsWith("TERM "), "signalled: $signals")
+    }
+
+    @Test
+    fun `an unrecorded editor is asked with SIGTERM first and every one is ended`() {
+        val signals = mutableListOf<String>()
+        val owner = runId
+        manager.terminateRecordedProcess = { signals += "TERM $it" }
+        manager.killRecordedProcess = { signals += "KILL $it" }
+        // Three that ignore the SIGTERM: their waits together pass the scan's own time limit.
+        bootstrap(alive = true, exits = true) {
+            unrecordedChild(8123, owner)
+            unrecordedChild(8124, owner)
+            unrecordedChild(8125, owner)
+        }
+
+        manager.stopServer()
+
+        val pids = listOf(8123, 8124, 8125)
+        assertEquals(pids.flatMap { listOf("TERM $it", "KILL $it") }.toSet(), signals.toSet())
+        assertEquals(6, signals.size)
+        for (pid in pids) {
+            assertTrue(signals.indexOf("TERM $pid") < signals.indexOf("KILL $pid"), "$pid was killed first: $signals")
+        }
+    }
+
+    @Test
+    fun `an editor that fails the identity checks gets no signal at all`() {
+        val signals = mutableListOf<String>()
+        manager.terminateRecordedProcess = { signals += "TERM $it" }
+        manager.killRecordedProcess = { signals += "KILL $it" }
+        record(8123)
+        File(temp, "proc/8123/environ").writeText("VSCODROID_SERVER_RUN_ID=replacement\u0000")
+        bootstrap(alive = true, exits = true) {
+            unrecordedChild(8124, "another-run")
+            unrecordedChild(8125, runId, entry = "user-script.js")
+        }
+
+        manager.stopServer()
+
+        assertTrue(signals.isEmpty(), "signalled: $signals")
     }
 
     @Test
@@ -157,10 +303,9 @@ class EditorShutdownTest {
         set("serverProcess", null)
         val rejected = PidProcess(4242L)
         mockkConstructor(ProcessBuilder::class)
-        every { anyConstructed<ProcessBuilder>().start() } returns rejected
-        every { Environment.buildProcessEnvironment(any(), any()) } answers {
+        every { anyConstructed<ProcessBuilder>().start() } answers {
             manager.stopServer()
-            emptyMap()
+            rejected
         }
 
         assertFalse(manager.startServer())
@@ -181,11 +326,8 @@ class EditorShutdownTest {
         every { anyConstructed<ProcessBuilder>().environment() } returns environment
         every { anyConstructed<ProcessBuilder>().start() } answers {
             rejectedRun = environment.getValue("VSCODROID_SERVER_RUN_ID")
-            rejected
-        }
-        every { Environment.buildProcessEnvironment(any(), any()) } answers {
             manager.stopServer()
-            emptyMap()
+            rejected
         }
 
         assertFalse(manager.startServer())
@@ -193,6 +335,30 @@ class EditorShutdownTest {
         assertTrue(rejectedRun.isNotEmpty(), "the fixture must reach the actual spawn boundary")
         assertEquals(listOf(4242, 8123), killed)
         assertFalse(note.exists())
+    }
+
+    @Test
+    fun `a retry ends its unrecorded editor before publishing the replacement owner`() {
+        val previous = runId
+        unrecordedChild(8123, previous)
+        unrecordedChild(8124, "another-run")
+        unrecordedChild(8125, previous, entry = "user-script.js")
+        unrecordedChild(8126, previous, uid = 12346)
+        unrecordedChild(8127, previous)
+        assertTrue(File(temp, "proc/8127/environ").delete())
+        manager.killRecordedProcess = { pid ->
+            val owner = ProcessManager::class.java.getDeclaredField("serverRunId")
+                .apply { isAccessible = true }.get(manager)
+            assertEquals(previous, owner, "the replacement was published before the old editor ended")
+            killed += pid
+        }
+
+        startFixture()
+
+        assertEquals(listOf(8123), killed)
+        assertNotEquals(previous, runId)
+        manager.stopServer()
+        assertEquals(listOf(8123), killed, "Stop must not signal an editor from another run")
     }
 
     @Test
@@ -218,11 +384,8 @@ class EditorShutdownTest {
         every { anyConstructed<ProcessBuilder>().environment() } returns environment
         every { anyConstructed<ProcessBuilder>().start() } answers {
             rejectedRun = environment.getValue("VSCODROID_SERVER_RUN_ID")
-            rejected
-        }
-        every { Environment.buildProcessEnvironment(any(), any()) } answers {
             manager.stopServer()
-            emptyMap()
+            rejected
         }
 
         assertFalse(manager.startServer())
@@ -381,6 +544,50 @@ class EditorShutdownTest {
             it.get(manager)
         }
         assertTrue(current === replacement, "the previous stop discarded the new process handle")
+    }
+
+    @Test
+    fun `reaping an unrecorded editor and starting again sweeps old run sockets`() {
+        val firstRun = runId
+        val firstSocket = editorBackendSocket(context, firstRun)!!.apply { writeText("") }
+        val orphanSocket = editorBackendSocket(context, "older-unrecorded-run")!!.apply { writeText("") }
+        val unrelated = File(temp, "keep.txt").apply { writeText("keep") }
+        unrecordedChild(8123, firstRun)
+
+        startFixture()
+
+        assertEquals(listOf(8123), killed)
+        assertFalse(firstSocket.exists(), "the reaped unrecorded run socket should be removed")
+        assertFalse(orphanSocket.exists(), "an older orphaned run socket should be swept")
+        assertTrue(unrelated.exists(), "files outside the run-socket pattern must survive")
+    }
+
+    @Test
+    fun `run socket sweep keeps only the socket named by a live editor note`() {
+        val liveRun = "live-recorded-run"
+        val liveRecordedSocket = editorBackendSocket(context, liveRun)!!.apply { writeText("") }
+        val deadOrphanSocket = editorBackendSocket(context, "dead-orphan-run")!!.apply { writeText("") }
+        val unrelatedSocket = File(temp, "user.sock").apply { writeText("") }
+        record(8123, port = manager.port + 1, owner = liveRun)
+        val withSocketPath = JSONObject(note.readText()).put("socketPath", liveRecordedSocket.path)
+        note.writeText(withSocketPath.toString())
+
+        startFixture()
+
+        assertTrue(liveRecordedSocket.exists(), "a live recorded pid in editor-server.pid keeps its socket")
+        assertFalse(deadOrphanSocket.exists(), "an orphaned run socket without a live note is swept")
+        assertTrue(unrelatedSocket.exists(), "non-run socket filenames must not be touched")
+
+        assertTrue(File(temp, "proc/8123").deleteRecursively())
+        startFixture()
+
+        assertFalse(liveRecordedSocket.exists(), "once the recorded pid is gone from proc, its socket is swept")
+
+        val unparseableNoteSocket = editorBackendSocket(context, "unparseable-note-run")!!.apply { writeText("") }
+        note.writeText("{not-json")
+        startFixture()
+
+        assertTrue(unparseableNoteSocket.exists(), "an unreadable editor-server.pid prevents sweeping")
     }
 
     private fun startFixture() {

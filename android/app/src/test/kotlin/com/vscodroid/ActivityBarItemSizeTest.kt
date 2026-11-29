@@ -42,8 +42,8 @@ class ActivityBarItemSizeTest {
 
     private val stylesheet: String =
         SourceScan.body(
-            SourceScan.read("src/main/kotlin/com/vscodroid/MainActivity.kt"),
-            "private fun injectTouchTargetCSS(",
+            SourceScan.read("src/main/kotlin/com/vscodroid/MainActivityPageScripts.kt"),
+            "internal fun MainActivity.injectTouchTargetCSS(",
         )
 
     /** The repository root is two levels above `android/app`, this suite's working directory. */
@@ -82,6 +82,17 @@ class ActivityBarItemSizeTest {
             patch.contains("matchMedia('(pointer: coarse)')"),
             "patch 0030 must ask the question the stylesheet asks, or one of them sizes an " +
                 "item the other does not draw",
+        )
+    }
+
+    @Test
+    fun `the stylesheet keeps items inside the narrow activity bar without horizontal clipping`() {
+        val rule = Regex("""\.activitybar \.action-item\s*\{[^}]+\}""").find(stylesheet)?.value
+        assertNotNull(rule, "MainActivity no longer declares .activitybar .action-item")
+        assertTrue(
+            !rule!!.contains("min-width"),
+            "MainActivity sets min-width: 44px on .activitybar .action-item inside a 32/36px rail, " +
+                "pushing the selected item edge past the clipped activity bar boundary",
         )
     }
 }

@@ -1,7 +1,7 @@
 # VSCodroid Privacy Policy
 
 **Effective Date: February 13, 2026**
-**Last Updated: November 11, 2026**
+**Last Updated: November 22, 2026**
 
 ## Summary
 
@@ -19,7 +19,7 @@ The third is different in kind and worth reading before you use it: the app bund
 
 ## How the App Works
 
-VSCodroid runs a local code editor server entirely on your Android device. The editor interface (VS Code Workbench) connects to this local server over `localhost` (127.0.0.1) -- your device talking to itself. No data is sent to any external server as part of normal app operation.
+VSCodroid runs a local code editor server entirely on your Android device. The editor interface (VS Code Workbench) connects to this local server over `localhost` (127.0.0.1): your device talking to itself. No data is sent to any external server as part of normal app operation, apart from the connections listed under **Network Access** below, some of which the editor makes on its own.
 
 All code execution -- whether Node.js, Python, Bash, or any other bundled runtime -- happens 100% on your device.
 
@@ -103,7 +103,7 @@ When you push, pull, clone or fetch, the bundled Git client reaches the remote y
 
 Additional toolchains (the Ruby, Java 25 and C/C++ languages, and the Codex engine) can be downloaded on-demand. There are two delivery paths, and the app chooses between them at runtime by asking Android which package installed it:
 
-- **Installed from the Google Play Store** (the installing package is `com.android.vending`): the toolchain arrives as a Google Play Asset Delivery pack, handled by the Google Play Store infrastructure. Google's privacy policy applies to Play Store interactions: https://policies.google.com/privacy.
+- **Installed from the Google Play Store** (the installing package is `com.android.vending`, or `com.google.android.feedback`, the name older versions of the Play Store install under): the toolchain arrives as a Google Play Asset Delivery pack, handled by the Google Play Store infrastructure. Google's privacy policy applies to Play Store interactions: https://policies.google.com/privacy.
 - **Installed any other way** -- a sideloaded APK, a debug build, `adb install` -- or when the installing package cannot be read at all: the app downloads a ZIP over HTTPS from this project's GitHub Releases (https://github.com/rmyndharis/VSCodroid/releases), following GitHub's redirect to its release-asset host. GitHub's privacy policy applies to that download.
 
 VSCodroid does not collect any data during either process.
@@ -115,6 +115,8 @@ When you run commands like `npm install` or `pip install` in the terminal, those
 `pip` is also pointed at a page this project publishes on GitHub Pages, one per Python version (for the Python this app bundles, https://rmyndharis.github.io/VSCodroid/wheels/3.14/wheels.html), which lists prebuilt Android builds of a few packages that PyPI has none of, such as `numpy` and `psutil`. pip reads that page when it looks for a package to install, including when the Jupyter extension installs `ipykernel`, and downloads a listed package from this project's GitHub Releases. Nothing from your files or code is sent. Like every request pip makes, including those to pypi.org, GitHub receives your device's IP address and pip's User-Agent, which names the versions of pip, Python and OpenSSL, the Android version, and the processor architecture, plus the versions of setuptools and the Rust compiler when those are installed, and whether pip appears to be running on a continuous-integration service; GitHub's privacy policy applies to them. How to turn this off is in the user guide, under Python Packages Written in C.
 
 Some extensions you install carry a program of their own inside the extension package you install from Open VSX. The Claude Code extension, for example, brings its command line tool that way; VSCodroid only starts the program for you. The extension's own privacy policy applies to it.
+
+An extension can also download its program from its own publisher when it first starts, as the Google Antigravity extension does with its engine. VSCodroid holds back the extension's starts of that engine until you turn it on in Settings, because while the engine runs, other apps on your device can reach it on a local port and use the account you signed in to it with. Of those starts, the only one VSCodroid lets through until then is the engine's version check, which runs the downloaded program with the single argument `--version` so the extension can confirm what it downloaded. The setting governs what an extension is allowed to start by a call that spells the engine out; it is not a barrier against a program or a task that is told what to run, which can start the engine whatever the setting says. The extension's own privacy policy applies to what it downloads and to what it sends.
 
 Programs you compile, install or write yourself run on your device, inside this app's own sandbox and with only this app's permissions. VSCodroid does not upload them, does not start them unless you do, and downloads no program of its own beyond the toolchains you pick (see Toolchain Downloads above).
 

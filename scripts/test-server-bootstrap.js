@@ -32,6 +32,7 @@ const { spawn, spawnSync } = require('child_process');
 const ASSETS = path.resolve(__dirname, '../android/app/src/main/assets');
 const SERVER_JS = path.join(ASSETS, 'server.js');
 const DNS_PROXY_JS = path.join(ASSETS, 'dns-proxy.js');
+const PROCESS_MONITOR_JS = path.join(ASSETS, 'process-monitor.js');
 const PLATFORM_FIX_JS = path.join(ASSETS, 'platform-fix.js');
 const PROCESS_MANAGER = path.resolve(
     __dirname, '../android/app/src/main/kotlin/com/vscodroid/service/ProcessManager.kt',
@@ -41,12 +42,12 @@ const PROCESS_MANAGER = path.resolve(
  * A fixture the bootstrap will accept: a server entry point and a product.json.
  *
  * `serverMain` replaces the entry point's body, and `null` leaves it out
- * altogether. `dnsProxy` copies the real proxy in beside the bootstrap, which is
- * what makes the preload reach it; a string writes that text as the proxy
- * instead, for the cases about what the bootstrap does with the file rather than
- * about what the proxy does once loaded.
+ * altogether. `dnsProxy` and `processMonitor` copy the real modules in beside
+ * the bootstrap, which is what makes the preloads reach them; a string writes
+ * that text as the file instead, for the cases about what the bootstrap does
+ * with the file rather than about what the module does once loaded.
  */
-function fixture(productJson, { serverMain = 'process.exit(0);\n', dnsProxy = false } = {}) {
+function fixture(productJson, { serverMain = 'process.exit(0);\n', dnsProxy = false, processMonitor = false } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vscodroid-bootstrap-'));
     fs.mkdirSync(path.join(dir, 'vscode-reh', 'out'), { recursive: true });
     fs.copyFileSync(SERVER_JS, path.join(dir, 'server.js'));
@@ -54,6 +55,11 @@ function fixture(productJson, { serverMain = 'process.exit(0);\n', dnsProxy = fa
         fs.writeFileSync(path.join(dir, 'dns-proxy.js'), dnsProxy);
     } else if (dnsProxy) {
         fs.copyFileSync(DNS_PROXY_JS, path.join(dir, 'dns-proxy.js'));
+    }
+    if (typeof processMonitor === 'string') {
+        fs.writeFileSync(path.join(dir, 'process-monitor.js'), processMonitor);
+    } else if (processMonitor) {
+        fs.copyFileSync(PROCESS_MONITOR_JS, path.join(dir, 'process-monitor.js'));
     }
     // Always beside the bootstrap, as in the app, where NODE_OPTIONS preloads it
     // and server.js hands it on to the editor server.
@@ -187,6 +193,11 @@ const BLACK_FORMATTER = 'ms-python.black-formatter';
 
 // The script that starts the page on the last theme; see INITIAL_THEME_MARKER.
 const INITIAL_THEME_MARKER = 'vscodroid-initial-theme';
+
+// The script that hands the workbench its first layout decision; see
+// CONFIGURATION_DEFAULTS_MARKER.
+const CONFIGURATION_DEFAULTS_MARKER = 'vscodroid-configuration-defaults';
+const SECONDARY_SIDE_BAR = 'workbench.secondarySideBar.defaultVisibility';
 
 // The object the app gives the page to post its colour to, read from the Kotlin
 // side, so that a page script posting under another name fails here.
@@ -334,12 +345,92 @@ if (process.getuid && process.getuid() !== 0) {
     fs.rmSync(dir, { recursive: true, force: true });
 }
 
-// 5b. The Python extension is let use the proposed APIs its manifest declares, and nothing
-//     else is. The workbench strips a declared proposal from every extension the server does
-//     not name, and ms-python.python then fails to activate at its first read of one. The
-//     server names an extension by `--enable-proposed-api <id>`; the same flag with no id
-//     turns the check off for every extension on the phone, so what matters here is the
-//     shape the bootstrap emits: the flag once, followed by exactly that id.
+// 5a. A broken or missing process-monitor.js costs process metrics and nothing
+//     else: a truncated or unparseable preload must never prevent server-main.js
+//     from starting.
+{
+    const dir = fixture(UPSTREAM, {
+        serverMain: "require('fs').writeFileSync(require('path').join(__dirname, 'ran'), '1');\n",
+        processMonitor: 'this file was truncated mid-write(\n',
+    });
+    const run = boot(dir);
+    assert.ok(
+        fs.existsSync(path.join(dir, 'vscode-reh', 'out', 'ran')),
+        `a process-monitor.js that does not parse stopped the editor server starting:\n${run.output}`,
+    );
+    assert.strictEqual(run.status, 0, `the bootstrap should carry on without the monitor:\n${run.output}`);
+    assert.match(
+        run.output,
+        /process-monitor/,
+        `nothing in the output names the monitor that could not be loaded:\n${run.output}`,
+    );
+    fs.rmSync(dir, { recursive: true, force: true });
+}
+
+{
+    const dir = fixture(UPSTREAM, {
+        serverMain: "require('fs').writeFileSync(require('path').join(__dirname, 'ran'), '1');\n",
+        processMonitor: false,
+    });
+    const run = boot(dir);
+    assert.ok(
+        fs.existsSync(path.join(dir, 'vscode-reh', 'out', 'ran')),
+        `a missing process-monitor.js stopped the editor server starting:\n${run.output}`,
+    );
+    assert.strictEqual(run.status, 0, `the bootstrap should carry on when process-monitor.js is absent:\n${run.output}`);
+    fs.rmSync(dir, { recursive: true, force: true });
+}
+
+// 5a2. An inherited VSCODROID_PROCESS_MONITOR=1 in server.js's environment must
+//      not trigger process-monitor.js's self-start branch during the bootstrap
+//      parse check: only server-main.js may self-start, keeping one writer.
+{
+    const dir = fixture(UPSTREAM, {
+        serverMain: [
+            "require('fs').writeFileSync(require('path').join(__dirname, 'child-pid'), String(process.pid));",
+            'process.exit(0);',
+            '',
+        ].join('\n'),
+        processMonitor: [
+            "const fs = require('fs');",
+            "const path = require('path');",
+            "if (process.env.VSCODROID_PROCESS_MONITOR === '1') {",
+            "    fs.appendFileSync(path.join(__dirname, 'self-started.log'), `${process.pid}\\n`);",
+            '}',
+            'module.exports = { start() {}, stop() {} };',
+            '',
+        ].join('\n'),
+    });
+    try {
+        const result = spawnSync(process.execPath, [path.join(dir, 'server.js'), '--host=127.0.0.1'], {
+            encoding: 'utf8',
+            timeout: 20_000,
+            env: { ...process.env, VSCODROID_PROCESS_MONITOR: '1' },
+        });
+        assert.strictEqual(result.status, 0, `bootstrap exited ${result.status}:\n${result.stdout}${result.stderr}`);
+        const childPid = fs.readFileSync(path.join(dir, 'vscode-reh', 'out', 'child-pid'), 'utf8').trim();
+        const startedPids = fs.readFileSync(path.join(dir, 'self-started.log'), 'utf8')
+            .trim()
+            .split('\n')
+            .filter(Boolean);
+        assert.deepStrictEqual(
+            startedPids,
+            [childPid],
+            `expected only server-main.js (${childPid}) to self-start when VSCODROID_PROCESS_MONITOR=1 ` +
+                `was inherited, but got: ${JSON.stringify(startedPids)}`,
+        );
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+// 5b. The Python, Jupyter, and Jupyter Renderers extensions are let use the proposed APIs their
+//     manifests declare, and nothing else is. The workbench strips a declared proposal from every
+//     extension the server does not name, causing testObserver / notebookKernelSource failures or
+//     dropping contribNotebookStaticPreloads. The server names an extension by
+//     `--enable-proposed-api <id>`, collected into a string[] across repeated flags; the same flag
+//     with no id turns the check off for every extension on the phone, so what matters here is the
+//     shape the bootstrap emits: the flag three times, each followed by one of those three ids.
 {
     const dir = fixture(UPSTREAM, {
         serverMain: "require('fs').writeFileSync(require('path').join(__dirname, 'argv.json'), " +
@@ -349,15 +440,11 @@ if (process.getuid && process.getuid() !== 0) {
     const argvFile = path.join(dir, 'vscode-reh', 'out', 'argv.json');
     assert.ok(fs.existsSync(argvFile), `the editor server was never launched:\n${run.output}`);
     const argv = JSON.parse(fs.readFileSync(argvFile, 'utf8'));
-    const at = argv.indexOf('--enable-proposed-api');
-    assert.ok(at >= 0, `the Python extension is not let use its proposed APIs: ${JSON.stringify(argv)}`);
-    assert.strictEqual(
-        argv.lastIndexOf('--enable-proposed-api'), at,
-        `the flag is given more than once: ${JSON.stringify(argv)}`,
-    );
-    assert.strictEqual(
-        argv[at + 1], 'ms-python.python',
-        `the flag must name the one extension that needs it: ${JSON.stringify(argv)}`,
+    const flagIndices = argv.reduce((acc, arg, i) => (arg === '--enable-proposed-api' ? [...acc, i] : acc), []);
+    assert.deepStrictEqual(
+        flagIndices.map((i) => argv[i + 1]),
+        ['ms-python.python', 'ms-toolsai.jupyter', 'ms-toolsai.jupyter-renderers'],
+        `the flag must appear three times naming Python, Jupyter, and Jupyter Renderers: ${JSON.stringify(argv)}`,
     );
     assert.ok(
         !argv.some((arg) => /^--enable-proposed-api=/.test(arg)),
@@ -395,18 +482,33 @@ async function preloadRidesAsOneToken() {
         'module.exports = { start: () => Promise.resolve({}) };',
         '',
     ].join('\n');
+    const processMonitor = [
+        "if (process.env.VSCODROID_PROCESS_MONITOR === '1') {",
+        "    require('fs').writeFileSync(",
+        "        require('path').join(__dirname, 'monitor-preload.json'),",
+        '        JSON.stringify(process.execArgv),',
+        '    );',
+        '}',
+        'module.exports = { start() {}, stop() {} };',
+        '',
+    ].join('\n');
 
-    const dir = fixture(UPSTREAM, { serverMain: 'setInterval(() => {}, 1000);\n', dnsProxy });
+    const dir = fixture(UPSTREAM, { serverMain: 'setInterval(() => {}, 1000);\n', dnsProxy, processMonitor });
     const preloadPath = path.join(dir, 'preload.json');
+    const monitorPreloadPath = path.join(dir, 'monitor-preload.json');
     const pidFile = path.join(dir, 'editor-server.pid');
     const bootstrap = spawn(process.execPath, [path.join(dir, 'server.js'), '--host=127.0.0.1'], {
         stdio: 'ignore',
     });
     let childPid = 0;
     try {
-        await until(() => fs.existsSync(preloadPath), 'the editor server to report its preload');
+        await until(
+            () => fs.existsSync(preloadPath) && fs.existsSync(monitorPreloadPath),
+            'the editor server to report its preloads',
+        );
         if (fs.existsSync(pidFile)) childPid = JSON.parse(fs.readFileSync(pidFile, 'utf8')).pid;
         const execArgv = JSON.parse(fs.readFileSync(preloadPath, 'utf8'));
+        const monitorExecArgv = JSON.parse(fs.readFileSync(monitorPreloadPath, 'utf8'));
 
         const proxyArgs = execArgv.filter((arg) => arg.includes('dns-proxy.js'));
         assert.strictEqual(
@@ -420,6 +522,16 @@ async function preloadRidesAsOneToken() {
                 'argument on the editor server\'s command line and the process monitor names ' +
                 `that row after the proxy rather than after server-main.js: ${proxyArgs[0]}`,
         );
+        const monitorArgs = monitorExecArgv.filter((arg) => arg.includes('process-monitor.js'));
+        assert.strictEqual(
+            monitorArgs.length, 1,
+            `the editor server was given ${monitorArgs.length} preload arguments naming the monitor: ` +
+                JSON.stringify(monitorExecArgv),
+        );
+        assert.ok(
+            monitorArgs[0].startsWith('--require='),
+            `the process monitor path was not passed as a single --require= token: ${monitorArgs[0]}`,
+        );
         assert.ok(
             !execArgv.includes('--require'),
             `a bare --require survives beside the joined form: ${JSON.stringify(execArgv)}`,
@@ -430,6 +542,153 @@ async function preloadRidesAsOneToken() {
         assert.strictEqual(
             fixArgs.length === 1 && fixArgs[0].startsWith('--require=') && fixArgs[0].endsWith('/platform-fix.js'), true,
             `the editor server was not given platform-fix.js as one preload token: ${JSON.stringify(execArgv)}`,
+        );
+    } finally {
+        if (childPid) { try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ } }
+        bootstrap.kill('SIGKILL');
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+/**
+ * The process monitor outlives the bootstrap, because it runs inside the editor
+ * server rather than in the bootstrap that Android SIGKILLs routinely.
+ *
+ * Also verifies that server-main.js sees neither VSCODROID_PROCESS_MONITOR in
+ * its environment nor the monitor preload in process.execArgv, so forked
+ * helpers and worker_threads never inherit it and duplicate snapshot writes.
+ */
+async function processMonitorSurvivesTheBootstrap() {
+    const serverMain = [
+        "const fs = require('fs');",
+        "const path = require('path');",
+        "fs.writeFileSync(path.join(__dirname, 'monitor-report.json'), JSON.stringify({",
+        '    envFlag: process.env.VSCODROID_PROCESS_MONITOR ?? null,',
+        '    execArgv: process.execArgv,',
+        '}));',
+        'setInterval(() => {}, 1000);',
+        '',
+    ].join('\n');
+
+    const dir = fixture(UPSTREAM, { serverMain, processMonitor: true });
+    const tmpOut = path.join(dir, 'tmp');
+    const fakeProc = path.join(dir, 'fake-proc');
+    fs.mkdirSync(tmpOut, { recursive: true });
+    fs.mkdirSync(fakeProc, { recursive: true });
+
+    const uid = process.getuid();
+    const writeFakeProc = (pid, argv) => {
+        const procDir = path.join(fakeProc, String(pid));
+        fs.mkdirSync(procDir, { recursive: true });
+        fs.writeFileSync(
+            path.join(procDir, 'status'),
+            `Name:\tnode\nPPid:\t1\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`,
+        );
+        fs.writeFileSync(path.join(procDir, 'cmdline'), argv.join('\0') + '\0');
+        fs.writeFileSync(path.join(procDir, 'stat'), `${pid} (node) S 1 ${'0 '.repeat(9)}7 3\n`);
+    };
+
+    const NODE = '/data/data/com.vscodroid/lib/arm64/libnode.so';
+    writeFakeProc(4001, [
+        NODE, `--require=${dir}/process-monitor.js`,
+        `${dir}/vscode-reh/out/server-main.js`, '--host', '127.0.0.1',
+    ]);
+
+    const procHook = path.join(dir, 'proc-hook.js');
+    fs.writeFileSync(procHook, [
+        "const fs = require('fs');",
+        "const path = require('path');",
+        `const FAKE_PROC = ${JSON.stringify(fakeProc)};`,
+        'const realReaddirSync = fs.readdirSync;',
+        'const realReadFileSync = fs.readFileSync;',
+        'fs.readdirSync = function (target, ...rest) {',
+        "    if (target === '/proc') return realReaddirSync.call(this, FAKE_PROC, ...rest);",
+        '    return realReaddirSync.call(this, target, ...rest);',
+        '};',
+        'fs.readFileSync = function (target, ...rest) {',
+        "    const s = String(target);",
+        "    if (s.startsWith('/proc/')) return realReadFileSync.call(this, path.join(FAKE_PROC, s.slice(6)), ...rest);",
+        '    return realReadFileSync.call(this, target, ...rest);',
+        '};',
+        'const realSetInterval = global.setInterval;',
+        'global.setInterval = function (fn, delay, ...rest) {',
+        '    return realSetInterval.call(this, fn, delay === 10000 ? 100 : delay, ...rest);',
+        '};',
+        '',
+    ].join('\n'));
+
+    const reportPath = path.join(dir, 'vscode-reh', 'out', 'monitor-report.json');
+    const pidFile = path.join(dir, 'editor-server.pid');
+    const snapshotPath = path.join(tmpOut, 'vscodroid-processes.json');
+    const bootstrap = spawn(
+        process.execPath,
+        [`--require=${procHook}`, path.join(dir, 'server.js'), '--host=127.0.0.1'],
+        { stdio: 'ignore', env: { ...process.env, TMPDIR: tmpOut } },
+    );
+    let childPid = 0;
+    try {
+        let report = null;
+        await until(() => {
+            try {
+                report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+                return true;
+            } catch {
+                return false;
+            }
+        }, 'the editor server to write its monitor report');
+
+        assert.strictEqual(
+            report.envFlag, null,
+            `VSCODROID_PROCESS_MONITOR leaked into server-main.js env: ${JSON.stringify(report.envFlag)}`,
+        );
+        assert.deepStrictEqual(
+            report.execArgv.filter((arg) => arg.includes('process-monitor') || arg === '--require'),
+            [],
+            'server-main.js still carries the process-monitor preload option, so forked helpers ' +
+                `and worker_threads would duplicate writes: ${JSON.stringify(report.execArgv)}`,
+        );
+        assert.ok(
+            report.execArgv.some((arg) => arg.includes('platform-fix.js')),
+            `stripping process-monitor.js dropped platform-fix.js from execArgv: ${JSON.stringify(report.execArgv)}`,
+        );
+
+        let initial = null;
+        await until(() => {
+            try {
+                initial = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'));
+                return Array.isArray(initial.tree) && initial.tree.some((e) => e.pid === 4001);
+            } catch {
+                return false;
+            }
+        }, 'the initial process monitor snapshot');
+
+        childPid = JSON.parse(fs.readFileSync(pidFile, 'utf8')).pid;
+        bootstrap.kill('SIGKILL');
+        await until(() => !alive(bootstrap.pid), 'the bootstrap to exit after SIGKILL');
+        assert.ok(alive(childPid), 'the editor server did not survive bootstrap SIGKILL');
+
+        writeFakeProc(4002, ['/data/data/com.vscodroid/lib/arm64/libbash.so', '-l']);
+        let updated = null;
+        await until(() => {
+            try {
+                const candidate = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'));
+                if (candidate.timestamp > initial.timestamp && candidate.tree.some((e) => e.pid === 4002)) {
+                    updated = candidate;
+                    return true;
+                }
+                return false;
+            } catch {
+                return false;
+            }
+        }, 'vscodroid-processes.json to keep updating after bootstrap SIGKILL', 3_000);
+
+        assert.strictEqual(
+            updated.tree.find((e) => e.pid === 4001).type, 'server',
+            'preloaded server-main.js was not classified as server in the surviving monitor snapshot',
+        );
+        assert.strictEqual(
+            updated.tree.find((e) => e.pid === 4002).type, 'terminal',
+            'the newly spawned process was not classified in the surviving monitor snapshot',
         );
     } finally {
         if (childPid) { try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ } }
@@ -612,6 +871,102 @@ async function stoppingTakesTheEditorServerWithIt() {
     }
 }
 
+// A Stop can reach the bootstrap after it has forked the editor server and
+// written the pid note, before the bootstrap finishes starting. The hook here
+// holds the bootstrap right after the pid note rename until the signal has been
+// sent, so the case does not depend on timing: a bootstrap that had not yet
+// registered its SIGTERM handler died of the default action and left its child
+// running.
+async function aStopWhileTheBootstrapStartsEndsTheEditorServer() {
+    const dir = fixture(UPSTREAM, { serverMain: 'setInterval(() => {}, 1000);\n' });
+    const pidFile = path.join(dir, 'editor-server.pid');
+    const stalled = path.join(dir, 'post-note-stall');
+    const release = path.join(dir, 'post-note-release');
+    const hook = path.join(dir, 'pid-note-hook.js');
+    fs.writeFileSync(hook, [
+        "const fs = require('fs');",
+        'const realRenameSync = fs.renameSync;',
+        'fs.renameSync = function (oldPath, newPath) {',
+        '    const result = realRenameSync.call(this, oldPath, newPath);',
+        `    if (String(newPath).endsWith('/editor-server.pid')) {`,
+        `        fs.writeFileSync(${JSON.stringify(stalled)}, '1');`,
+        '        const pause = new Int32Array(new SharedArrayBuffer(4));',
+        `        while (!fs.existsSync(${JSON.stringify(release)})) Atomics.wait(pause, 0, 0, 10);`,
+        '    }',
+        '    return result;',
+        '};',
+        '',
+    ].join('\n'));
+    const bootstrap = spawn(
+        process.execPath,
+        [`--require=${hook}`, path.join(dir, 'server.js'), '--host=127.0.0.1'],
+        {
+            stdio: 'ignore',
+            env: { ...process.env, VSCODROID_SERVER_RUN_ID: 'starting-run' },
+        },
+    );
+    let childPid = 0;
+    try {
+        await until(() => fs.existsSync(stalled), 'the bootstrap to write the editor pid note');
+        childPid = JSON.parse(fs.readFileSync(pidFile, 'utf8')).pid;
+        bootstrap.kill('SIGTERM');
+        await sleep(200);
+        fs.writeFileSync(release, '1');
+        await until(() => !alive(childPid), 'the editor server to be ended by a bootstrap stopped while starting', 5_000);
+        await until(() => !alive(bootstrap.pid), 'the bootstrap to exit once its child had gone');
+        assert.ok(!fs.existsSync(pidFile), 'the note of an editor server that was stopped was left behind');
+    } finally {
+        if (childPid) { try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ } }
+        bootstrap.kill('SIGKILL');
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+// The same Stop one step earlier: fork() has returned and the bootstrap has not
+// reached its next line. The preload here holds fork's caller in that span until
+// the signal has been sent, so the case does not depend on timing: a bootstrap
+// that registered its SIGTERM handler after the fork died of the default action
+// there, before writing the note, and left the child it had just forked running.
+async function aStopRightAfterTheForkEndsTheEditorServer() {
+    const dir = fixture(UPSTREAM, { serverMain: 'setInterval(() => {}, 1000);\n' });
+    const pidFile = path.join(dir, 'editor-server.pid');
+    const forked = path.join(dir, 'forked');
+    const release = path.join(dir, 'fork-release');
+    const hook = path.join(dir, 'fork-hook.js');
+    fs.writeFileSync(hook, [
+        "const fs = require('fs');",
+        "const childProcess = require('child_process');",
+        'const fork = childProcess.fork;',
+        'childProcess.fork = function (...rest) {',
+        '    const child = fork.apply(this, rest);',
+        '    fs.writeFileSync(' + JSON.stringify(forked) + ', String(child.pid));',
+        '    const pause = new Int32Array(new SharedArrayBuffer(4));',
+        '    while (!fs.existsSync(' + JSON.stringify(release) + ')) Atomics.wait(pause, 0, 0, 10);',
+        '    return child;',
+        '};',
+        '',
+    ].join('\n'));
+    const bootstrap = spawn(process.execPath, ['--require', hook, path.join(dir, 'server.js'), '--host=127.0.0.1'], {
+        stdio: 'ignore',
+        env: { ...process.env, VSCODROID_SERVER_RUN_ID: 'forking-run' },
+    });
+    let childPid = 0;
+    try {
+        await until(() => fs.existsSync(forked), 'the bootstrap to fork the editor server');
+        childPid = Number(fs.readFileSync(forked, 'utf8'));
+        bootstrap.kill('SIGTERM');
+        await sleep(200);
+        fs.writeFileSync(release, '1');
+        await until(() => !alive(childPid), 'the editor server forked just before a stop to be ended', 5_000);
+        await until(() => !alive(bootstrap.pid), 'the bootstrap to exit once its child had gone');
+        assert.ok(!fs.existsSync(pidFile), 'the note of an editor server that was stopped was left behind');
+    } finally {
+        if (childPid) { try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ } }
+        bootstrap.kill('SIGKILL');
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
 async function exitingBootstrapPreservesReplacementNote() {
     const dir = fixture(UPSTREAM, { serverMain: 'setInterval(() => {}, 1000);\n' });
     const pidFile = path.join(dir, 'editor-server.pid');
@@ -671,7 +1026,7 @@ async function exitingBootstrapPreservesReplacementNote() {
     // server.js, where nothing else would notice a missing bracket until a device
     // silently stopped applying the list.
     const bodies = [...once.matchAll(/<script>\n([\s\S]*?)\n\t\t<\/script>/g)].map((m) => m[1]);
-    assert.strictEqual(bodies.length, 3, `expected the three injected scripts, got ${bodies.length}`);
+    assert.strictEqual(bodies.length, 4, `expected the four injected scripts, got ${bodies.length}`);
     bodies.forEach((b) => new Function(b)); // eslint-disable-line no-new-func -- a parse check
 
     // The page is also given the extension recommendations, and they have to land
@@ -722,6 +1077,46 @@ async function exitingBootstrapPreservesReplacementNote() {
             entry.onFileOpen.some((c) => c.languages.includes('python')),
             'nothing recommends the formatter for Python',
         );
+
+        // The layout decides which side bars to open once, before the welcome
+        // extension's contributed defaults exist, so the one that keeps the Chat bar
+        // shut has to be in the construction options themselves. Under
+        // `configurationDefaults`, which the browser's default configuration
+        // registers when it is built; anywhere else in the settings is read by
+        // nothing.
+        assert.strictEqual(
+            settings.configurationDefaults?.[SECONDARY_SIDE_BAR], 'hidden',
+            `${SECONDARY_SIDE_BAR} did not reach the page's configurationDefaults`,
+        );
+
+        // The same script on a page that already carries defaults of its own: the
+        // entries stay, and a value already given for the key is the page's choice.
+        const body = bodies.find((b) => b.includes(CONFIGURATION_DEFAULTS_MARKER));
+        assert.ok(body, 'no injected script carries the configuration defaults marker');
+        const carried = { configurationDefaults: { 'editor.fontSize': 20, [SECONDARY_SIDE_BAR]: 'visible' } };
+        const carriedEl = {
+            getAttribute: () => JSON.stringify(carried),
+            setAttribute: (_name, value) => Object.assign(carried, JSON.parse(value)),
+        };
+        new Function('document', body)({ // eslint-disable-line no-new-func
+            getElementById: (id) => (id === 'vscode-workbench-web-configuration' ? carriedEl : null),
+        });
+        assert.strictEqual(carried.configurationDefaults['editor.fontSize'], 20,
+            'the script dropped a default the page already carried');
+        assert.strictEqual(carried.configurationDefaults[SECONDARY_SIDE_BAR], 'visible',
+            'the script overwrote a value the page already gave for the key');
+
+        // The extension contributes the same default for the same key, and that is the
+        // value a device ends up on once the extension host is up. A second copy that
+        // drifts would start the page one way and settle it another, which is the flash
+        // this removes turned into a different one.
+        const extensions = path.join(__dirname, '..', 'android/app/src/main/assets/extensions');
+        const welcome = fs.readdirSync(extensions).filter((n) => n.startsWith('vscodroid.vscodroid-welcome-'));
+        assert.strictEqual(welcome.length, 1, `expected one bundled welcome extension, got ${welcome.length}`);
+        const contributed = JSON.parse(fs.readFileSync(path.join(extensions, welcome[0], 'package.json'), 'utf8'))
+            .contributes.configurationDefaults[SECONDARY_SIDE_BAR];
+        assert.strictEqual(settings.configurationDefaults[SECONDARY_SIDE_BAR], contributed,
+            `the page starts on a different ${SECONDARY_SIDE_BAR} than the welcome extension contributes`);
     }
 
     const twice = boot(dir);
@@ -887,7 +1282,9 @@ async function exitingBootstrapPreservesReplacementNote() {
         // the first theme's before the workbench adds its own, and each theme
         // after that in place of the one before, at the end.
         const workbench = { classList: Object.assign([], { contains(c) { return this.includes(c); } }), vars: {} };
-        const head = {};
+        const head = { tagName: 'HEAD' };
+        const styleEl = { tagName: 'STYLE' };
+        const titleEl = { tagName: 'TITLE' };
         const document = {
             getElementById: (id) => (id === 'vscode-workbench-web-configuration' ? el : null),
             querySelector: (selector) => (selector === '.monaco-workbench' && workbench.built ? workbench : null),
@@ -902,7 +1299,11 @@ async function exitingBootstrapPreservesReplacementNote() {
             constructor(callback) { this.callback = callback; }
             observe(target, options) { observers.push({ target, options, callback: this.callback }); }
         }
-        const getComputedStyle = (node) => ({ getPropertyValue: (name) => node.vars[name] || '' });
+        let styleReads = 0;
+        const getComputedStyle = (node) => {
+            styleReads++;
+            return { getPropertyValue: (name) => node.vars[name] || '' };
+        };
         // The server, answering a path the way server-main.js does: the file, or
         // 404 where there is none.
         const requests = [];
@@ -930,12 +1331,14 @@ async function exitingBootstrapPreservesReplacementNote() {
             'window', 'XMLHttpRequest', 'performance', 'addEventListener', body)(
             document, localStorage, matchMedia, MutationObserver, getComputedStyle, { search }, window, XMLHttpRequest,
             performance, addEventListener);
-        const retitle = () => {
+        const notify = (mutations) => {
+            const isCharData = mutations.some((m) => m && m.type === 'characterData');
             observers
-                .filter((o) => o.target === head && o.options.childList && o.options.subtree)
-                .forEach((o) => o.callback([]));
+                .filter((o) => o.target === head && o.options.subtree && (isCharData ? o.options.characterData : o.options.childList))
+                .forEach((o) => o.callback(mutations));
             return root.style.backgroundColor;
         };
+        const retitle = () => notify([{ target: titleEl, addedNodes: [{ nodeType: 3 }], removedNodes: [{ nodeType: 3 }] }]);
         return {
             settings: JSON.parse(data),
             painted: root.style.backgroundColor,
@@ -945,12 +1348,13 @@ async function exitingBootstrapPreservesReplacementNote() {
             requests,
             recorded: items['vscodroid-device-scheme'],
             writes: () => writes,
+            styleReads: () => styleReads,
             /**
              * The head changes the way a theme change rewrites its style element,
              * with the workbench then showing `theme`, or not built yet when that
              * is undefined. Answers the root's colour after.
              */
-            changeHead: (theme) => {
+            changeHead: (theme, mutations = [{ target: head, addedNodes: [styleEl], removedNodes: [] }]) => {
                 if (theme) {
                     const list = workbench.classList;
                     const before = workbench.id ? workbench.id.split(' ') : [];
@@ -960,8 +1364,9 @@ async function exitingBootstrapPreservesReplacementNote() {
                     if (!list.includes('monaco-workbench')) list.push('file-icons-enabled', 'monaco-workbench', 'linux', 'web');
                 }
                 Object.assign(workbench, theme ? { built: true, ...theme } : { built: false });
-                return retitle();
+                return notify(mutations);
             },
+            notify,
             /** The window title changes, which changes the head and leaves the theme alone. */
             retitle,
         };
@@ -1576,21 +1981,89 @@ async function exitingBootstrapPreservesReplacementNote() {
     // The theme changes while the page is open, here Light Modern to Dark Modern.
     // The root fills the space the soft keyboard gives back until the workbench
     // lays itself out again, so it has to follow: without the observer of the
-    // head it stays white under the dark theme. Every change of the window title
-    // changes the head too, and one that leaves the theme alone writes nothing.
+    // head it stays white under the dark theme. Title and metadata updates in
+    // the head must skip getComputedStyle altogether, while style additions,
+    // style textContent updates, and stylesheet link changes still sync.
     {
         const page = load({ splash: { baseTheme: 'vs', colorInfo: { background: '#ffffff' } }, last: 'light', dark: false });
         assert.strictEqual(page.painted, '#ffffff', 'a light theme does not get a light blank page');
         const dark = shown('vs-dark vscode-theme-defaults-themes-dark_modern-json', { 'editor.background': ' #1f1f1f' });
         assert.strictEqual(page.changeHead(dark), '#1f1f1f',
             'the root keeps the theme the page started on after the theme changed');
+        const readsAfterStyleAdd = page.styleReads();
+        assert.strictEqual(readsAfterStyleAdd, 1, 'adding a style element did not trigger a style read');
         page.retitle();
+        page.notify([{ target: { tagName: 'HEAD' }, addedNodes: [{ tagName: 'TITLE' }], removedNodes: [] }]);
+        page.notify([{ target: { tagName: 'HEAD' }, addedNodes: [{ tagName: 'META' }], removedNodes: [] }]);
+        assert.strictEqual(
+            page.styleReads(), readsAfterStyleAdd,
+            'a <title> or <meta> head mutation triggered getComputedStyle unnecessarily',
+        );
         assert.strictEqual(page.writes(), 1, 'a change of the head that leaves the theme alone rewrote the record');
         // The window behind the page shows where the page has not painted at a new
         // size, so it takes each colour the root does, and once per change.
         assert.deepStrictEqual(page.posted, ['#ffffff', '#1f1f1f'],
             'the app is not told the colour of each theme the page shows, or is told it again on a title change, ' +
             'so the space the keyboard gives back can show the colour of a theme no longer shown');
+        // Rewriting textContent inside an existing <style> element (as VS Code does on
+        // dynamic theme updates) must still sync colours.
+        assert.strictEqual(
+            page.changeHead(lightModern, [{ target: { tagName: 'STYLE' }, addedNodes: [{ nodeType: 3 }], removedNodes: [{ nodeType: 3 }] }]),
+            '#ffffff',
+            'updating textContent of an existing <style> element did not sync the theme',
+        );
+        assert.strictEqual(page.styleReads(), readsAfterStyleAdd + 1, 'a <style> textContent update did not read styles');
+        assert.strictEqual(page.writes(), 2, 'a <style> textContent update did not persist the new theme');
+        assert.deepStrictEqual(page.posted, ['#ffffff', '#1f1f1f', '#ffffff']);
+        // Adding or removing a <link> stylesheet element must also sync colours.
+        assert.strictEqual(
+            page.changeHead(dark, [{ target: { tagName: 'HEAD' }, addedNodes: [{ tagName: 'LINK' }], removedNodes: [] }]),
+            '#1f1f1f',
+            'adding a <link> element did not sync the theme',
+        );
+        assert.strictEqual(
+            page.changeHead(lightModern, [{ target: { tagName: 'HEAD' }, addedNodes: [], removedNodes: [{ tagName: 'LINK' }] }]),
+            '#ffffff',
+            'removing a <link> element did not sync the theme',
+        );
+        // Lowercase tagName and characterData edits inside a <style> text node must also sync,
+        // while characterData edits inside <title> remain ignored after initial sync.
+        assert.strictEqual(
+            page.changeHead(dark, [{ target: { tagName: 'head' }, addedNodes: [{ tagName: 'style' }], removedNodes: [] }]),
+            '#1f1f1f',
+            'adding a lowercase <style> element did not sync the theme',
+        );
+        assert.strictEqual(
+            page.changeHead(lightModern, [{ type: 'characterData', target: { nodeType: 3, parentNode: { tagName: 'STYLE' } } }]),
+            '#ffffff',
+            'a characterData mutation inside a <style> text node did not sync the theme',
+        );
+        const readsBeforeTitleCharData = page.styleReads();
+        page.notify([{ type: 'characterData', target: { nodeType: 3, parentNode: { tagName: 'TITLE' } } }]);
+        assert.strictEqual(
+            page.styleReads(), readsBeforeTitleCharData,
+            'a characterData mutation inside <title> triggered getComputedStyle unnecessarily',
+        );
+    }
+
+    // Boot-order race: if initial <style> tags land in head before .monaco-workbench mounts,
+    // the first post-mount head mutation (even a title update) still runs initial sync, and
+    // subsequent title mutations skip getComputedStyle.
+    {
+        const page = load({ splash: { baseTheme: 'vs', colorInfo: { background: '#ffffff' } }, last: 'light', dark: false });
+        const dark = shown('vs-dark vscode-theme-defaults-themes-dark_modern-json', { 'editor.background': '#1f1f1f' });
+        assert.strictEqual(page.changeHead(undefined), '#ffffff', 'pre-mount style insert changed initial colour');
+        assert.strictEqual(
+            page.changeHead(dark, [{ target: { tagName: 'TITLE' }, addedNodes: [{ nodeType: 3 }], removedNodes: [{ nodeType: 3 }] }]),
+            '#1f1f1f',
+            'first post-mount head mutation did not run initial theme sync after pre-mount style insertion',
+        );
+        const readsAfterFirstSync = page.styleReads();
+        page.retitle();
+        assert.strictEqual(
+            page.styleReads(), readsAfterFirstSync,
+            'a <title> mutation after initial sync still triggered getComputedStyle',
+        );
     }
 
     // A head that changes before the workbench is built leaves the colour the page started with.
@@ -1693,7 +2166,7 @@ async function exitingBootstrapPreservesReplacementNote() {
     const page = fs.readFileSync(pagePath, 'utf8');
     const injected = [...page.matchAll(/<script nonce="\{\{WORKBENCH_SCRIPT_NONCE\}\}">\n(\t\t\t\/\* vscodroid-[\s\S]*?)\n\t\t<\/script>/g)];
     assert.strictEqual(
-        injected.length, 3,
+        injected.length, 4,
         `the injected scripts do not carry the page's nonce, so its policy refuses them:\n${page}`,
     );
     assert.ok(!/\n\t\t<script>\n/.test(page), 'a bare <script> was injected into a page trusted by nonce');
@@ -1714,6 +2187,10 @@ async function exitingBootstrapPreservesReplacementNote() {
     assert.ok(
         /Could not widen the trusted link domains/.test(run.output),
         `a page this cannot extend should be named:\n${run.output}`,
+    );
+    assert.ok(
+        /Could not add the first-layout defaults/.test(run.output),
+        `the first-layout defaults should name a page they cannot extend:\n${run.output}`,
     );
     fs.rmSync(dir, { recursive: true, force: true });
 }
@@ -1770,12 +2247,15 @@ async function exitingBootstrapPreservesReplacementNote() {
 }
 
 preloadRidesAsOneToken()
+    .then(processMonitorSurvivesTheBootstrap)
     .then(privateSocketBackend)
     .then(redirectedPrivateSocketParentIsRefused)
     .then(() => require('./test-server-run-proof.js'))
     .then(proxySurvivesTheBootstrap)
     .then(exitingBootstrapPreservesReplacementNote)
     .then(stoppingTakesTheEditorServerWithIt)
+    .then(aStopWhileTheBootstrapStartsEndsTheEditorServer)
+    .then(aStopRightAfterTheForkEndsTheEditorServer)
     .then(() => {
         console.log(
             'ok -- product.json survives a truncated file and an unwritable directory, a missing ' +

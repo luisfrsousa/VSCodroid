@@ -49,7 +49,7 @@ flowchart TD
   REPO["GitHub Repository"] --> B1["Pull request to main, and every push to main<br/>build.yml: debug APK, unit tests, instrumented suite compiled<br/>lint.yml: Android lint and the repository self-checks"]
   REPO --> B2["A pull request touching one of seven build-configuration paths, or a push to main touching those or the app sources<br/>r8.yml: R8, the resource shrinker and lintVitalRelease"]
   REPO --> B3["Tag v*<br/>release.yml: published server checked against this commit, then signed AAB and APK, toolchain ZIPs, GitHub Release"]
-  REPO --> B4["Push to main touching docs/site, the user guide or the privacy policy<br/>pages.yml: publishes the usage site"]
+  REPO --> B4["Push to main touching docs/site, the user guide, the privacy policy or the changelog, a finished release.yml run, Monday 04:17 UTC, or by hand<br/>pages.yml: publishes the usage site"]
   REPO --> B5["r8.yml: Monday 03:00 UTC, pushes to main, pull requests, or by hand<br/>patch-drift.yml: Monday 04:00 UTC, or by hand"]
   REPO --> B6["Dispatched by hand on a VS Code bump, arm64 runner<br/>build-vscode-oss.yml: builds the server once per version"]
 ```
@@ -110,7 +110,7 @@ jobs:
 | Cache | Holds | Key | Rebuilt when |
 |-------|-------|-----|--------------|
 | `downloads-` | The server tarball, the Termux `.deb` files and their index, the npm and musl payloads, the fetched extensions | Hash of `VSCODE_VERSION`, `VSCODE_COMMIT`, `patches/**`, `branding/**` and every `scripts/` file that fetches or verifies one of them | Any of those change |
-| `assets-` | The unpacked tree that goes into the APK: `assets/vscode-reh/`, `assets/usr/`, `assets/extensions/` and `jniLibs/arm64-v8a/` | The same hash inputs | Any of those change |
+| `assets-` | The unpacked tree that goes into the APK: `assets/vscode-reh/`, `assets/usr/`, `assets/extensions/`, `assets/nls/`, `jniLibs/arm64-v8a/` and `server/vscode-reh/` | The NDK version and a superset of those inputs: the build scripts and sources of the addons, the glibc shim, the exec interceptor, the trampoline and the Claude shim, and the extensions tree | Any of those change |
 
 Both declare `restore-keys`, so a miss on the exact key still restores the newest older entry.
 That matters for correctness, not just speed: on an `assets-` hit the fetch step and its digest
@@ -172,8 +172,8 @@ unrelated to the versionName. 1.0.0 shipped as 10; 1.1.0 ships as 12, because 11
 was uploaded and burned.
 
 ```kotlin
-versionCode = 19
-versionName = "1.8.0"
+versionCode = 23
+versionName = "1.11.0"
 ```
 
 This document described an encoded scheme, `major * 1_000_000 + minor * 10_000 +
@@ -281,7 +281,7 @@ what is translated and what is not, because a listing is read before the guide i
 
 | Policy | Compliance |
 |--------|-----------|
-| Binary execution | On a Play install, every binary the app itself installs is delivered by Play: the core tools in the base APK (the exec interceptor that lets the terminal run programs among them, shipped as an asset and unpacked under the app's own files), and the optional toolchains as on-demand asset packs. Core tools (Node.js, Python, Git plus its `git-remote-curl` helper, bash, tmux, make, ripgrep, ssh, ssh-keygen and the musl loader) ship as `.so` in the base APK's `jniLibs`. The optional toolchains (**Ruby, Java 25, C/C++ and Codex, those four and no others**) are never in the APK and arrive as on-demand asset packs, selected by the user and fetched by Play. Note that the app has a second delivery path outside Play's scope: an install whose installing package is neither `com.android.vending` nor Play's legacy `com.google.android.feedback` (sideload, debug build, `adb install`, and any installer that records no name at all) downloads the same toolchains as ZIPs over HTTPS from this project's GitHub Releases. The app never downloads executable code to change its own behaviour. What a user builds or installs inside the app's private storage (a compiled program, a package from pip or npm, a Git hook) runs inside the app's sandbox with the app's own permissions, through the system dynamic linker, the same route the Termux build on Google Play uses; a program an extension brings with it is started by a loader the app ships, in the same sandbox. Nothing listens on the network for it; the only server binds the loopback interface and requires a token. |
+| Binary execution | On a Play install, every binary the app itself installs is delivered by Play: the core tools in the base APK (the exec interceptor that lets the terminal run programs among them, shipped as an asset and unpacked under the app's own files), and the optional toolchains as on-demand asset packs. Core tools (Node.js, Python, Git plus its `git-remote-curl` helper, bash, tmux, make, ripgrep, ssh, ssh-keygen and the musl loader) ship as `.so` in the base APK's `jniLibs`. The optional toolchains (**Ruby, Java 25, C/C++ and Codex, those four and no others**) are never in the APK and arrive as on-demand asset packs, selected by the user and fetched by Play. Note that the app has a second delivery path outside Play's scope: an install whose installing package is neither `com.android.vending` nor Play's legacy `com.google.android.feedback` (sideload, debug build, `adb install`, and any installer that records no name at all) downloads the same toolchains as ZIPs over HTTPS from this project's GitHub Releases. The app never downloads executable code to change its own behaviour. What a user builds or installs inside the app's private storage (a compiled program, a package from pip or npm, a Git hook) runs inside the app's sandbox with the app's own permissions, through the system dynamic linker, the same route the Termux build on Google Play uses; a program an extension brings with it is started by the musl loader the app ships or, when it is built for Android, by the system loader, in the same sandbox. The editor gateway binds loopback and forwards to an app-private socket; its protected routes require a token. The Google Antigravity extension's engine listens on loopback behind a relay the extension host opens, and that engine, not the app, protects its own page and calls with its own token; the app holds back the extension's starts of what it keeps in `~/.gemini`, beyond the engine's version check, until the user turns on a setting that is off by default. Only what a start spells out is seen: a program told what to run (`sh -c`, an interpreter, `env` in front of the system loader) or a name a shell command builds from a variable or a pattern gets past it, so the setting holds back what an extension starts in the usual way and is no barrier against code in the extension host that sets out to run the engine. Commands and development servers started by the user may also listen on the network. |
 | Foreground Service (specialUse) | Local development server powering the code editor. Must run persistently to serve the IDE UI and handle file operations. |
 | Permissions | Six on the listing, four of them ours. `android/app/src/main/AndroidManifest.xml` declares INTERNET (the editor page's loopback link to the local server, extension marketplace, toolchain downloads), FOREGROUND_SERVICE + FOREGROUND_SERVICE_SPECIAL_USE (dev server) and POST_NOTIFICATIONS (service notification). The manifest merger then adds two the source file never names, and the Play listing shows that merged set: FOREGROUND_SERVICE_DATA_SYNC, from Play's asset delivery library, and `com.vscodroid.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`, which AndroidX defines for the app itself at signature protection level. **No WAKE_LOCK and no MANAGE_EXTERNAL_STORAGE**: this row claimed both as "optional" and neither was ever declared; MANAGE_EXTERNAL_STORAGE would pull in a Play declaration process the app has no need of. External folders are reached through SAF, which is a user grant per folder and not a permission. No camera/mic/location/contacts. Check the merged manifest a release build writes under `app/build/intermediates/merged_manifest/release/`, not this row and not the source file; `scripts/check-permission-claims.py` reads both halves and holds `docs/PRIVACY_POLICY.md` to what it finds. |
 | Privacy | No telemetry collected and nothing sent to any server of ours. One bundled feature does send user content to a third party and must be declared: GitHub Copilot Chat, which has no account and no chat until the user signs in to GitHub, after which the prompt and the code it attaches as context go to GitHub. When the extension is enabled, it still loads and runs from every start, signed in or not. Everything else stays on device. See §5.4 and https://rmyndharis.github.io/VSCodroid/privacy-policy.html |
@@ -430,17 +430,21 @@ with no section naming the version a user installed.
    open a fresh empty `## [Unreleased]` above it, and move the link definitions
    at the foot of the file with it: `[Unreleased]` now compares vX.Y.Z...HEAD,
    and a new `[X.Y.Z]` line compares the previous tag with vX.Y.Z
-2. Bump versionName and versionCode together in android/app/build.gradle.kts.
+2. Bump versionName and versionCode together in android/app/build.gradle.kts. The same version is written by hand in docs/04-TECHNICAL_SPEC.md (the `versionCode` and `versionName` block), in the `versionCode` and `versionName` block under this plan's release steps, and as the placeholder of `VSCodroid Version` in .github/ISSUE_TEMPLATE/bug_report.yml; change all four, since scripts/check-version-copies.py (lint.yml and release.yml) refuses a copy that differs from build.gradle.kts.
    release.yml refuses a tag that disagrees with versionName, and refuses a
    versionCode that is not greater than the previous v* tag's
-3. Land both on main. The tag is taken from main, so there is one line of
-   history and nothing to cherry-pick afterwards
+3. Land both on main, on the day of the tag. The tag is taken from main, so there
+   is one line of history and nothing to cherry-pick afterwards. `pages.yml` builds
+   the site from `CHANGELOG.md` on every push to main and drops only `[Unreleased]`,
+   so the release notes are public as soon as this lands: landed days before the
+   tag, the site names a release that does not exist yet
 4. Run the minified build on an emulator before tagging. R8 and the resource
    shrinker run on the release build type alone, and r8.yml proves only that
    they finish: a member reached by name that no keep rule covers is removed
    without an error, and no debug build and no CI job shows it.
-   - Timing: dispatch only after step 3 has landed. An APK still carrying the
-     previous versionCode upgrades without re-running setup, and tests nothing
+   - Timing: dispatch only after step 3 has landed, so the run builds the
+     versionName and versionCode being released: the upgrade below then runs
+     setup for that version, and the commit the run built is the commit to tag
    - Server: the run below starts by comparing every input of the server build
      with the commit the `server-<version>` tag points at, and fails with the
      files that differ when main has moved one since the last publish
@@ -571,7 +575,8 @@ holds whatever was compiled last.
 - APK download for sideloading
 - Useful for users who can't access Play Store
 - Each GitHub Release includes: APK, AAB, the toolchain ZIPs, `toolchains.sha256`,
-  `checksums.sha256`, a build manifest, and generated release notes (`release.yml`)
+  `checksums.sha256`, a build manifest, `mapping.txt`, `app-release-symbols.zip`, and
+  generated release notes (`release.yml`)
 - **The toolchain ZIPs are a delivery channel, not a convenience artifact.**
   `ToolchainRegistry` points every non-Play install at `releases/latest/download/`, and
   `ToolchainManager.pinLatest` then prefers `releases/download/v<versionName>/` when that
@@ -615,9 +620,28 @@ disagree.
 
 When the bundled Python moves to a new minor, the manifest is re-pinned for it and a page is written
 beside the old one, never over it: every device still on an older APK keeps reading the page for its
-own interpreter. psutil comes from Termux's `python-psutil` package, whose pool keeps only the
-current revision, so a rebuild after Termux has moved on fails until that entry is re-pinned to the
-new file; the wheel already on the release is unaffected.
+own interpreter. psutil and cryptography come from Termux's `python-psutil` and
+`python-cryptography` packages, whose pool keeps only the current revision, so a rebuild after
+Termux has moved on fails until that entry is re-pinned to the new file; the wheel already on the
+release is unaffected.
+
+cffi is compiled here, by `scripts/build-cffi-wheel.py`, from the inputs `built-from` pins in its
+entry: nobody publishes an Android wheel of it and cryptography cannot be imported without it. That
+script runs only for a new cffi version or a new Python minor, and needs the NDK revision the entry
+names. Its wheel goes onto the new release first, because the entry's `url` is that asset and
+`build-wheelhouse.py` fetches it from there like any mirrored wheel:
+
+```bash
+python3 scripts/build-cffi-wheel.py            # leaves the wheel in .build/wheelhouse-built
+gh release create <release-tag> --prerelease --title "Python wheelhouse <minor>-<n>" \
+  --notes "..." .build/wheelhouse-built/cffi-*.whl
+# Point the cffi entry's url at that asset and clear its sha256, then:
+python3 scripts/build-wheelhouse.py --record
+gh release upload <release-tag> $(ls .build/wheelhouse/* | grep -v '/cffi-')
+```
+
+A release whose cffi is unchanged skips those steps: the entry keeps naming the asset on the release
+it was first uploaded to, and that wheel is uploaded again with the others.
 
 ### 8.4 Future: F-Droid
 

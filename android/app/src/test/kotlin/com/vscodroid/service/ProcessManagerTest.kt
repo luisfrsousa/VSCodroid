@@ -8,6 +8,7 @@ import com.vscodroid.util.Logger
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
+import io.mockk.spyk
 import io.mockk.mockkConstructor
 import io.mockk.mockkObject
 import io.mockk.unmockkAll
@@ -437,32 +438,30 @@ class ProcessManagerTest {
         // this pins the behaviour that replaced it so nobody restores the check
         // without reading why it went.
         //
-        // The holder in the case that matters is not a stranger. It is our own
-        // editor server, surviving a SIGKILL of the parent that forked it -- a
-        // live, working server that the open WebView is still talking to.
-        // Refusing to start took that editor away from the user to fix
-        // bookkeeping, and could not recover afterwards: the port is resolved only
-        // while it is zero, so the refusal repeated for the life of the instance.
+        // At a restart the holder is never a stranger. It is this process's own
+        // EditorGateway, which binds the origin once and keeps it through every
+        // stop and restart, while the editor listens on a private socket. A start
+        // that refused a held port would refuse every restart, and the port is
+        // the origin the open WebView and its IndexedDB are keyed to. A port
+        // another program holds is a different case, met only by the first start
+        // of a process, whose bind the real gateway refuses: that start moves
+        // (`a cold start moves off a remembered port a stranger is holding`).
         //
-        // StubServer(null) holds the port without serving on it, so this asserts
-        // the start proceeds because of the port's state and not because of
-        // anything the holder answers.
-        val holder = StubServer(null)
-        try {
-            manager.portField = holder.port
+        // So the holder here is the gateway, bound by an earlier start. It was a
+        // listener of the suite's own until #584 made the origin the app's, and
+        // that version went on passing only because the stubbed gateway never
+        // refuses a bind; the real one would have moved the start.
+        val port = EditorGateway.instance.bind(0)
+        manager.portField = port
 
-            assertTrue(
-                startAndAwaitWatchdog(),
-                "a held port must not stop a restart; the surviving server is usually " +
-                    "ours, and the user is still using it",
-            )
-            assertEquals(
-                holder.port, manager.port,
-                "and the port must still be the one the WebView is bound to",
-            )
-        } finally {
-            holder.stop()
-        }
+        assertTrue(
+            startAndAwaitWatchdog(),
+            "a held port must not stop a restart; the holder is this process's own gateway",
+        )
+        assertEquals(
+            port, manager.port,
+            "and the port must still be the one the WebView is bound to",
+        )
     }
 
     @Test
@@ -506,11 +505,13 @@ class ProcessManagerTest {
     @Test
     fun `a stop that does not finish in time force-kills rather than waiting on`() {
         // Two invariants in one, and the issue that prompted this asked for
-        // neither directly. The wait must be BOUNDED -- the notification's Stop
-        // action reaches here on the main thread, and anything dispatched behind
-        // it waits too, which is what users saw as a freeze. And when the budget
-        // elapses the process must be killed outright, because shortening a wait
-        // without the forcible kill trades a freeze for an orphaned Node.
+        // neither directly. The wait must be BOUNDED -- `Service.onDestroy`
+        // reaches here on the main thread, and anything dispatched behind it
+        // waits too, which is what users saw as a freeze while the notification's
+        // Stop ran it there as well (it has a thread of its own now, whose end
+        // the foreground card waits for). And when the budget elapses the
+        // process must be killed outright, because shortening a wait without the
+        // forcible kill trades a freeze for an orphaned Node.
         val process = mockk<Process>(relaxed = true) {
             every { isAlive } returns true
             // The server ignores SIGTERM in this scenario -- the case the budget
@@ -545,6 +546,7 @@ class ProcessManagerTest {
             .writeText("/lib/libnode.so\u0000/data/server/vscode-reh/out/server-main.js\u0000")
         File(tempDir, "proc/$pid/environ").writeText("VSCODROID_SERVER_RUN_ID=stop-fixture\u0000")
         manager.procDirField = File(tempDir, "proc")
+        manager.editorsDieOfTheirSigterm(File(tempDir, "proc"))
     }
 
     @Test
@@ -582,18 +584,19 @@ class ProcessManagerTest {
 
     @Test
     fun `a stop the bootstrap answers leaves the recorded pid alone`() {
-        // The guard on the reap above, and not a no-op assertion. A bootstrap that
-        // exited did so from its child's exit handler, so that child is already
-        // gone and the note it left was deleted in the same handler. A note still
-        // sitting there after a clean stop therefore belongs to something started
-        // since, and signalling it would end a server this stop has nothing to do
-        // with.
+        // A bootstrap that answers the SIGTERM exits from its child's exit handler,
+        // which deletes the note first: the stop then finds neither the note nor the
+        // child, and signals nothing.
         val killed = mutableListOf<Int>()
         manager.killRecordedProcess = { killed += it }
         recordEditorServer(pid = 8123, port = 13400)
         val process = mockk<Process>(relaxed = true) {
             every { isAlive } returns true
-            every { waitFor(any(), any()) } returns true
+            every { waitFor(any(), any()) } answers {
+                File(tempDir, "server/editor-server.pid").delete()
+                File(tempDir, "proc/8123").deleteRecursively()
+                true
+            }
         }
         manager.serverProcessField = process
 
@@ -605,12 +608,13 @@ class ProcessManagerTest {
     @Test
     fun `stopping a second time touches nothing and reports nothing running`() {
         // Two callers now stop the same server on one Stop press. NodeService
-        // does it inline when the notification action arrives, because a service
-        // that is started *and* bound is not destroyed by stopSelf() alone, and
-        // then Service.onDestroy does it again once the activity finishes and
-        // releases the binding. The second call has to be harmless as a property
-        // of this class rather than as an accident of ordering, because which
-        // one runs second depends on how quickly the activity goes away.
+        // does it on its stop thread when the notification action arrives,
+        // because a service that is started *and* bound is not destroyed by
+        // stopSelf() alone, and then Service.onDestroy does it again on the main
+        // thread once the activity finishes and releases the binding. The second
+        // call has to be harmless as a property of this class rather than as an
+        // accident of ordering: it runs whatever the first one left, including
+        // nothing at all after a first stop that threw.
         val process = mockk<Process>(relaxed = true) {
             every { isAlive } returns true
             every { waitFor(any(), any()) } returns true
@@ -1219,14 +1223,15 @@ class ProcessManagerTest {
 
     @Test
     fun `a stop that lands while the server is spawning takes the process with it`() {
-        // The window NodeService.shutdown documents and leaves to onDestroy to
-        // reap. `stopServer()` runs on the main thread and reads `serverProcess`,
-        // which is null everywhere above the spawn, so a Stop pressed inside the
-        // few milliseconds ProcessBuilder.start() takes destroys nothing and
-        // returns. What it leaves is a Node process with no foreground service
-        // tracking it, no watchdog, and the editor port in its hand: the next cold
-        // start either adopts it, keeping the session, or moves to another port
-        // and takes the workbench's IndexedDB with it.
+        // The window between a start's last look at the stop and its spawn.
+        // `stopServer()` runs on another thread (the stop thread of
+        // NodeService.shutdown, or the main one from Service.onDestroy) and reads
+        // `serverProcess`, which is null everywhere above the spawn, so a Stop
+        // pressed inside the few milliseconds ProcessBuilder.start() takes
+        // destroys nothing and returns. What it leaves is a Node process with no
+        // foreground service tracking it and no watchdog, serving a private socket
+        // nothing routes to, which only the next cold start finds, by its note,
+        // and adopts or reaps.
         //
         // The stop is fired from inside the start rather than raced against it.
         // buildProcessEnvironment is the last thing startServer asks for before it
@@ -2866,6 +2871,7 @@ class AdoptionTest {
             .writeText("/lib/libnode.so\u0000/data/server/vscode-reh/out/$entry\u0000")
         File(tempDir, "proc/$pid/environ").writeText("VSCODROID_SERVER_RUN_ID=$runId\u0000")
         manager.procDirField = File(tempDir, "proc")
+        manager.editorsDieOfTheirSigterm(File(tempDir, "proc"))
         stub?.proofKey = runId
     }
 
@@ -2997,12 +3003,20 @@ class AdoptionTest {
         val holder = serving(200)
         recordEditorServer(4242, holder.port)
         holder.proofKey = "another-private-run"
+        val events = mutableListOf<String>()
+        val gateway = EditorGateway.instance
+        every { gateway.withdrawBackend(any()) } answers { events += "withdraw ${firstArg<String>()}" }
+        manager.killRecordedProcess = { events += "kill $it" }
 
         assertTrue(manager.startServer())
 
         assertFalse(manager.isAdopted())
         assertFalse(manager.probeReadiness())
         assertNull(manager.connectionToken)
+        assertEquals(
+            listOf("withdraw run-4242", "kill 4242"), events,
+            "the survivor that failed the proof must stop receiving the page's bytes before it is ended",
+        )
     }
 
     @Test
@@ -3044,6 +3058,38 @@ class AdoptionTest {
             asked!!.contains("tkn"),
             "the liveness probe must not carry the connection token: $asked",
         )
+    }
+
+    @Test
+    fun `an editor that survived on a temporary port is adopted there, not at home`() {
+        // A start that found home busy records its editor on the port it took. If
+        // that editor outlives the application process, the next cold start must
+        // adopt it where it is: starting from home would neither adopt it nor end
+        // it, since both compare the note's port with the start's, and the person's
+        // terminals would go on running in a process nothing tracks.
+        val survivor = StubServer(200, commit).also { stub = it }
+        val home = if (survivor.port == 13337) 13338 else 13337
+        remember(home)
+        recordEditorServer(pid = 4242, port = survivor.port)
+
+        assertTrue(manager.startServer(), "adopting is a successful start")
+        assertTrue(manager.isAdopted(), "the survivor on the temporary port must be adopted")
+        assertEquals(survivor.port, manager.port, "and the start must stay on the survivor's origin")
+    }
+
+    @Test
+    fun `a dead editor recorded on a temporary port leaves the start at home`() {
+        // The other half: a note is not a survivor. A start that followed a note of
+        // a process that is gone would keep the person away from home for nothing.
+        val survivor = StubServer(200, commit).also { stub = it }
+        val home = if (survivor.port == 13337) 13338 else 13337
+        remember(home)
+        recordEditorServer(pid = 4242, port = survivor.port)
+        File(tempDir, "proc/4242").deleteRecursively()
+
+        assertTrue(manager.startServer())
+        assertFalse(manager.isAdopted(), "nothing of ours survives to adopt")
+        assertEquals(home, manager.port, "the start must go home")
     }
 
     /** Spawns over a holder with no note, which is not ours to adopt, and waits for the exit. */
@@ -3288,7 +3334,7 @@ class AdoptionTest {
         // NodeService restarts it on Dispatchers.IO, an orphan of the previous run
         // still holds the port, and the start parks inside the adoption round trip
         // for a second of connect plus a second of read while the notification's
-        // Stop action runs stopServer() on the main thread.
+        // Stop action runs stopServer() on the service's stop thread.
         //
         // That stop reads `adopted` as false for the whole of the window, so it
         // reaps nothing and returns; the branch then cleared isShuttingDown and
@@ -3299,12 +3345,13 @@ class AdoptionTest {
         //
         // Fired from the serving thread, between the request being read and the
         // answer being written, so the stop is inside the round trip by
-        // construction rather than by timing.
+        // construction rather than by timing. Both calls, as `NodeService.shutdown`
+        // makes them.
         val killed = mutableListOf<Int>()
         manager.killRecordedProcess = { killed += it }
         val holder = serving(200)
         recordEditorServer(pid = 4242, port = holder.port)
-        holder.beforeAnswer = { manager.stopServer() }
+        holder.beforeAnswer = { manager.stopServer(); manager.releaseAwayOrigin() }
 
         assertFalse(
             manager.startServer(),
@@ -3325,6 +3372,110 @@ class AdoptionTest {
             "the stop asked for the server to be gone, and the orphan it could not see " +
                 "is the only thing left holding the port",
         )
+        assertNull(EditorGateway.instance.boundPort, "the origin this refused start bound was kept")
+    }
+
+    /**
+     * The Stop of the notification inside an adoption on a temporary origin, the one a start
+     * follows its survivor to, or binds when home is busy. `NodeService.shutdown` releases that
+     * origin right after `stopServer()`, under the start, so the start can no longer read the
+     * port it bound from the field: the survivor's note names that port and nothing else.
+     */
+    private fun stopInsideAdoptionRequest(request: Int, awayFromHome: Boolean): List<Int> {
+        val killed = mutableListOf<Int>()
+        manager.killRecordedProcess = { killed += it }
+        val holder = serving(200)
+        recordEditorServer(pid = 4242, port = holder.port)
+        remember(if (awayFromHome) holder.port + 1 else holder.port)
+        var requests = 0
+        holder.beforeAnswer = {
+            if (++requests == request) { manager.stopServer(); manager.releaseAwayOrigin() }
+        }
+
+        assertFalse(manager.startServer(), "a start a stop refused reported success")
+        assertTrue(requests >= request, "the stop never landed inside the adoption")
+        return killed
+    }
+
+    @Test
+    fun `a stop inside the version check on a temporary origin ends the survivor`() {
+        assertEquals(listOf(4242), stopInsideAdoptionRequest(1, awayFromHome = true), "the survivor was left running")
+    }
+
+    @Test
+    fun `a stop inside the run proof on a temporary origin ends the survivor`() {
+        assertEquals(listOf(4242), stopInsideAdoptionRequest(2, awayFromHome = true), "the survivor was left running")
+    }
+
+    @Test
+    fun `a stop inside the run proof at home ends the survivor`() {
+        assertEquals(listOf(4242), stopInsideAdoptionRequest(2, awayFromHome = false), "the survivor was left running")
+    }
+
+    @Test
+    fun `a stop inside an adoption that fails spawns no editor afterwards`() {
+        // At home, so the stop releases nothing and the port stays known: what is left to
+        // pin is the step after the survivor that failed its check has been reaped, which
+        // went on to rotate the token and spawn although the stop had already landed.
+        val holder = serving(200, reports = "another-build")
+        recordEditorServer(pid = 4242, port = holder.port)
+        remember(holder.port)
+        manager.killRecordedProcess = { }
+        holder.beforeAnswer = { manager.stopServer(); manager.releaseAwayOrigin() }
+
+        assertFalse(manager.startServer(), "a start a stop refused reported success")
+
+        verify(exactly = 0) { Environment.buildProcessEnvironment(any(), any()) }
+        assertEquals(token, File(tempDir, "token").readText(), "a stopped start rotated the token")
+    }
+
+    /**
+     * Holds the reap a stop causes inside its SIGTERM and stops again meanwhile, as
+     * `NodeService.onDestroy` does after the notification's Stop. That stop runs on the main
+     * thread and takes the lock the start holds, so it must not wait for the editor to leave.
+     */
+    private fun assertAnotherStopIsNotHeldByTheReap() {
+        val reaping = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        manager.terminateRecordedProcess = {
+            reaping.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            File(tempDir, "proc/$it").deleteRecursively()
+        }
+        val started = AtomicReference<Boolean?>()
+        val starter = thread { started.set(manager.startServer()) }
+        var stopper: Thread? = null
+        try {
+            assertTrue(reaping.await(10, TimeUnit.SECONDS), "the start never reaped the survivor")
+            stopper = thread { manager.stopServer() }
+            stopper.join(2_000)
+            assertFalse(stopper.isAlive, "a stop waited for the reap of the survivor")
+        } finally {
+            release.countDown()
+            starter.join(10_000)
+            stopper?.join(10_000)
+        }
+        assertEquals(false, started.get())
+    }
+
+    @Test
+    fun `a stop does not wait behind the reap of a stop that landed before adoption`() {
+        val holder = serving(200)
+        recordEditorServer(pid = 4242, port = holder.port)
+        val gateway = EditorGateway.instance
+        every { gateway.noteAwayFromHome(any()) } answers { manager.stopServer() }
+
+        assertAnotherStopIsNotHeldByTheReap()
+    }
+
+    @Test
+    fun `a stop does not wait behind the reap of a stop that landed inside adoption`() {
+        val holder = serving(200)
+        recordEditorServer(pid = 4242, port = holder.port)
+        val first = AtomicBoolean(true)
+        holder.beforeAnswer = { if (first.compareAndSet(true, false)) manager.stopServer() }
+
+        assertAnotherStopIsNotHeldByTheReap()
     }
 
     @Test
@@ -3352,6 +3503,10 @@ class AdoptionTest {
             "and stay on the origin the workbench's IndexedDB is keyed to",
         )
         assertNull(manager.serverProcessField, "adoption spawns nothing")
+        val gateway = EditorGateway.instance
+        val recordedSocket = editorBackendSocket(contextMock, "run-4242")!!
+        verify(exactly = 1) { gateway.selectBackend(any(), any()) }
+        verify(exactly = 1) { gateway.selectBackend(recordedSocket, "run-4242") }
     }
 
     @Test
@@ -3783,6 +3938,8 @@ class AdoptionTest {
         assertFalse(manager.isAdopted())
         assertFalse(manager.isReady())
         assertNull(manager.connectionToken, "a departed editor must stop publishing its token")
+        val gateway = EditorGateway.instance
+        verify(exactly = 1) { gateway.withdrawBackend("run-4242") }
     }
 
     @Test
@@ -4196,7 +4353,9 @@ class AdoptionTest {
             assertTrue(entered.await(5, TimeUnit.SECONDS), "adoption never reached its recorded-pid read")
             stopper = thread(name = "adoption-stopper") {
                 try {
+                    // NodeService.shutdown, then the stop of its onDestroy.
                     manager.stopServer()
+                    manager.releaseAwayOrigin()
                     manager.stopServer()
                 } catch (error: Throwable) {
                     failure.set(error)
@@ -4226,6 +4385,40 @@ class AdoptionTest {
             assertFalse(starter.isAlive || stopper?.isAlive == true || watch?.isAlive == true)
         }
     }
+    @Test
+    fun aLiveNoteFailingBuildProofMustNotDisplaceAFreeHome() {
+        val foreign = StubServer(200, "different-build").also { stub = it }
+        val home = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        assertTrue(PortFinder.isPortAvailable(home))
+        remember(home)
+        recordEditorServer(pid = 4242, port = foreign.port)
+        manager.killRecordedProcess = {
+            foreign.stop()
+            File(tempDir, "proc/4242").deleteRecursively()
+        }
+        assertTrue(manager.startServer())
+        assertFalse(manager.isAdopted(), "the build proof must still prevent adoption")
+        assertEquals(home, manager.port, "an unproved note must not move the replacement editor away from a free home")
+    }
+
+    @Test
+    fun aRecycledEditorPidForAnotherRunMustNotDivertAFreeHome() {
+        val foreign = StubServer(200, commit).also { stub = it }
+        val home = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        assertTrue(PortFinder.isPortAvailable(home))
+        remember(home)
+        recordEditorServer(pid = 4242, port = foreign.port)
+        val currentOwner = UUID.randomUUID().toString()
+        foreign.proofKey = currentOwner
+        File(tempDir, "proc/4242/environ").writeText("VSCODROID_SERVER_RUN_ID=$currentOwner\u0000")
+        val killed = AtomicBoolean(false)
+        manager.killRecordedProcess = { killed.set(true) }
+        assertTrue(manager.startServer())
+        assertFalse(manager.isAdopted(), "a recycled editor pid must not authenticate the stale note")
+        assertFalse(killed.get(), "ownership verification must prevent killing the different run")
+        assertEquals(home, manager.port, "a stale note whose recorded run is absent must not divert a free home")
+    }
+
 }
 
 /**
@@ -4871,4 +5064,585 @@ class HeapOverrideLatchTest {
         assertEquals(0, heapKillsForValue(storedValue = 1024, storedKills = 3, currentValue = 900))
         assertEquals(0, heapKillsForValue(storedValue = 0, storedKills = 3, currentValue = 1024))
     }
+}
+
+/**
+ * The home port: the one an install's workbench storage lives under, kept when a
+ * start finds it busy.
+ *
+ * The page's origin includes the port, and the WebView keeps the workbench's
+ * settings, sign-ins and open editors per origin. A port taken because home was
+ * busy therefore serves its process only; remembered in home's place, it moved
+ * the editor to a new origin for good, and everything stored under home stayed
+ * behind with nothing said, although the next cold start found home free.
+ *
+ * Each application process here is a real [EditorGateway] of its own, since the
+ * gateway is what holds the port for the life of a process, and a busy port is
+ * held by a real socket on 127.0.0.1, so the gateway's bind and [PortFinder]'s
+ * probe meet it the way they would on a device. Preferences are a stand-in that
+ * keeps what is written under the port's key.
+ */
+class HomePortTest {
+
+    @TempDir
+    lateinit var tempDir: File
+
+    private lateinit var contextMock: Context
+    private var stored = 0
+    private var writes = 0
+    private val gateways = mutableListOf<EditorGateway>()
+    private val managers = mutableListOf<ProcessManager>()
+    private val holders = mutableListOf<ServerSocket>()
+
+    @BeforeEach
+    fun setUp() {
+        mockkObject(Logger)
+        every { Logger.w(any(), any(), any()) } just Runs
+        every { Logger.w(any(), any()) } just Runs
+        every { Logger.i(any(), any()) } just Runs
+        every { Logger.d(any(), any()) } just Runs
+        every { Logger.e(any(), any(), any()) } just Runs
+        every { Logger.e(any(), any()) } just Runs
+
+        mockkObject(Environment)
+        every { Environment.getNodePath(any()) } returns "/bin/echo"
+        every { Environment.getServerScript(any()) } returns "server.js"
+        every { Environment.buildProcessEnvironment(any(), any()) } returns emptyMap()
+        every { Environment.getExtensionsDir(any()) } returns "extensions"
+        every { Environment.getUserDataDir(any()) } returns "data"
+        every { Environment.getLogsDir(any()) } returns "logs"
+
+        stored = 0
+        writes = 0
+        val editor = mockk<android.content.SharedPreferences.Editor>(relaxed = true)
+        every { editor.putInt("server_port", any()) } answers {
+            stored = secondArg()
+            writes++
+            editor
+        }
+        val prefs = mockk<android.content.SharedPreferences>(relaxed = true)
+        every { prefs.getInt("server_port", any()) } answers { stored }
+        every { prefs.edit() } returns editor
+
+        contextMock = mockk<Context>(relaxed = true)
+        every { contextMock.cacheDir } returns tempDir
+        every { contextMock.filesDir } returns tempDir
+        every { contextMock.getSharedPreferences(any(), any()) } returns prefs
+    }
+
+    @AfterEach
+    fun tearDown() {
+        managers.forEach { it.stopServer() }
+        gateways.forEach { it.close() }
+        holders.forEach { runCatching { it.close() } }
+        unmockkAll()
+    }
+
+    /** A gateway for one application process. */
+    private fun gateway(): EditorGateway = EditorGateway().also { gateways += it }
+
+    /** A manager as a new service creates it, on [gateway]: nothing bound by it yet. */
+    private fun manager(gateway: EditorGateway): ProcessManager =
+        ProcessManager(contextMock, gateway).also { managers += it }
+
+    /** Another program on [port], until the test closes it. */
+    private fun hold(port: Int): ServerSocket =
+        ServerSocket(port, 0, InetAddress.getByName("127.0.0.1")).also { holders += it }
+
+    /** A port the scan would hand out now, so one [PortFinder.rememberHome] accepts. */
+    private fun freePort(): Int = PortFinder.findAvailablePort().also {
+        assertTrue(it < 32768, "precondition failed: the scan range was already full")
+    }
+
+    private fun start(manager: ProcessManager): Boolean {
+        val exited = CountDownLatch(1)
+        manager.onServerCrashed = { exited.countDown() }
+        val started = manager.startServer()
+        assertTrue(exited.await(5, TimeUnit.SECONDS), "watchdog never reported the exit")
+        return started
+    }
+
+    /** The end of an application process: its server stopped and its gateway gone. */
+    private fun endProcess(manager: ProcessManager, gateway: EditorGateway) {
+        manager.stopServer()
+        gateway.close()
+    }
+
+    @Test
+    fun `a home port busy at one start is used again at the next`() {
+        val home = freePort()
+        stored = home
+        val holder = hold(home)
+        val firstGateway = gateway()
+        val first = manager(firstGateway)
+
+        assertTrue(start(first))
+        assertNotEquals(home, first.port, "a held home cannot be bound")
+        assertEquals(home, stored, "the port taken while $home was held must not replace it")
+
+        endProcess(first, firstGateway)
+        holder.close()
+        val second = manager(gateway())
+
+        assertTrue(start(second))
+        assertEquals(
+            home, second.port,
+            "with $home free again the next start must use it: the workbench's storage lives there",
+        )
+        assertEquals(home, stored)
+    }
+
+    @Test
+    fun `a start away from home says so once`() {
+        val home = freePort()
+        stored = home
+        hold(home)
+        val manager = manager(gateway())
+
+        assertTrue(start(manager))
+        assertEquals(home, manager.takeAwayFromHome(), "the person must be told the start could not use $home")
+        assertEquals(0, manager.takeAwayFromHome(), "and told once")
+
+        assertTrue(start(manager), "a restart in the same process")
+        assertEquals(0, manager.takeAwayFromHome(), "a restart in the same process is not a new start away from home")
+    }
+
+    @Test
+    fun `a start at home says nothing`() {
+        val home = freePort()
+        stored = home
+        val manager = manager(gateway())
+
+        assertTrue(start(manager))
+        assertEquals(home, manager.port)
+        assertEquals(0, manager.takeAwayFromHome())
+    }
+
+    @Test
+    fun `an install that has already moved stays on the port it moved to`() {
+        // Before home was kept, one busy start moved an install for good, and its
+        // present storage lives under the port it moved to. That port is the
+        // remembered one and so it is home; the scan's first free port, under which
+        // only older storage lies, is not.
+        val scanFirst = freePort()
+        val moved = ServerSocket(scanFirst, 0, InetAddress.getByName("127.0.0.1")).use {
+            PortFinder.findAvailablePort()
+        }
+        assertNotEquals(scanFirst, moved, "precondition failed: the scan did not step over $scanFirst")
+        stored = moved
+        val manager = manager(gateway())
+
+        assertTrue(start(manager))
+        assertEquals(moved, manager.port, "the port an install already moved to must stay its home")
+        assertEquals(moved, stored)
+        assertEquals(0, manager.takeAwayFromHome())
+    }
+
+    @Test
+    fun `a home port busy at every start stays home, and the temporary port stays the same`() {
+        val home = freePort()
+        stored = home
+        hold(home)
+        val firstGateway = gateway()
+        val first = manager(firstGateway)
+
+        assertTrue(start(first))
+        val away = first.port
+        assertNotEquals(home, away)
+        assertEquals(home, first.takeAwayFromHome())
+
+        endProcess(first, firstGateway)
+        val second = manager(gateway())
+
+        assertTrue(start(second))
+        assertEquals(
+            away, second.port,
+            "with $home still held the next start must take the same temporary port, so that " +
+                "what is stored there stays together",
+        )
+        assertEquals(home, second.takeAwayFromHome(), "and say so again: it is another start away from home")
+        assertEquals(home, stored, "home is still the remembered port")
+        assertEquals(0, writes, "nothing was written over it")
+    }
+
+    @Test
+    fun `a fresh install remembers the port it bound`() {
+        val manager = manager(gateway())
+
+        assertTrue(start(manager))
+        assertEquals(manager.port, stored, "the first port an install binds is its home")
+        assertEquals(0, manager.takeAwayFromHome())
+    }
+
+    @Test
+    fun `a stop gives up a temporary origin, so the next start can go home`() {
+        // The application process outlives a stopped service, and its gateway keeps
+        // the port it bound. Without this, opening the editor again in that process
+        // inherited the temporary port, whatever had become of home.
+        val home = freePort()
+        stored = home
+        val holder = hold(home)
+        val gateway = gateway()
+        val first = manager(gateway)
+
+        assertTrue(start(first))
+        first.stopServer()
+        holder.close()
+        first.releaseAwayOrigin()
+        assertNull(gateway.boundPort, "the temporary origin must be given up at a stop")
+
+        val second = manager(gateway)
+        assertTrue(start(second))
+        assertEquals(home, second.port, "the next start in the same process must go home")
+    }
+
+    @Test
+    fun `a stop never gives up home`() {
+        val home = freePort()
+        stored = home
+        val gateway = gateway()
+        val manager = manager(gateway)
+
+        assertTrue(start(manager))
+        manager.stopServer()
+        manager.releaseAwayOrigin()
+
+        assertEquals(home, gateway.boundPort, "home stays reserved against other programs while the process lives")
+    }
+
+    /**
+     * The survivor of an earlier process, recorded on the temporary port [away], and a manager
+     * whose SIGKILL hook collects the pids it ends.
+     */
+    private fun followedSurvivor(away: Int, killed: MutableList<Int>): Pair<EditorGateway, ProcessManager> {
+        val runId = "run-4242"
+        val socket = editorBackendSocket(contextMock, runId)!!
+        File(tempDir, "server").mkdirs()
+        File(tempDir, "server/editor-server.pid").writeText(
+            org.json.JSONObject().put("pid", 4242).put("port", away).put("runId", runId)
+                .put("socketPath", socket.path).toString(),
+        )
+        File(tempDir, "proc/4242").mkdirs()
+        File(tempDir, "proc/4242/cmdline").writeText("/lib/libnode.so\u0000/data/server/vscode-reh/out/server-main.js\u0000")
+        File(tempDir, "proc/4242/environ").writeText("VSCODROID_SERVER_RUN_ID=$runId\u0000")
+        val gateway = spyk(EditorGateway()).also { gateways += it }
+        val manager = manager(gateway)
+        manager.procDirField = File(tempDir, "proc")
+        manager.killRecordedProcess = { killed += it }
+        manager.editorsDieOfTheirSigterm(File(tempDir, "proc"))
+        return gateway to manager
+    }
+
+    @Test
+    fun `a stop landing as a start follows its survivor gives up the temporary origin`() {
+        // The survivor of an earlier process ran on a temporary port, and a start follows
+        // it there to adopt it. A stop that lands once that port is bound ends the survivor
+        // and must not leave the start's listener on a port that is not home.
+        val home = freePort()
+        stored = home
+        hold(home)
+        val away = freePort()
+        val killed = mutableListOf<Int>()
+        val (gateway, manager) = followedSurvivor(away, killed)
+        every { gateway.bind(any()) } answers {
+            callOriginal().also { manager.stopServer(); manager.releaseAwayOrigin() }
+        }
+
+        assertFalse(manager.startServer(), "a start a stop refused reported success")
+
+        assertEquals(listOf(4242), killed, "the survivor the stop landed on was left running")
+        assertNull(gateway.boundPort, "the temporary origin $away outlived the stop that refused its start")
+        assertEquals(home, stored)
+    }
+
+    @Test
+    fun `a stop landing after a start bound its survivor's port still ends the survivor`() {
+        // One step later than the case above: the bound port is already the start's, and the
+        // release that comes with the notification's Stop clears it under the start.
+        val home = freePort()
+        stored = home
+        hold(home)
+        val away = freePort()
+        val killed = mutableListOf<Int>()
+        val (gateway, manager) = followedSurvivor(away, killed)
+        every { gateway.noteAwayFromHome(any()) } answers {
+            callOriginal(); manager.stopServer(); manager.releaseAwayOrigin()
+        }
+
+        assertFalse(manager.startServer(), "a start a stop refused reported success")
+
+        assertEquals(listOf(4242), killed, "the survivor the stop landed on was left running")
+        assertFalse(File(tempDir, "server/editor-server.pid").exists(), "the survivor's note would be adopted again")
+        assertNull(gateway.boundPort, "the temporary origin $away outlived the stop that refused its start")
+    }
+    @Test
+    fun stoppedStartMustNotBindAfterTemporaryRelease() {
+        val home = freePort()
+        stored = home
+        hold(home)
+        val gateway = spyk(EditorGateway()).also { gateways += it }
+        val manager = manager(gateway)
+        val entered = CountDownLatch(1)
+        val proceed = CountDownLatch(1)
+        val first = AtomicBoolean(true)
+        val result = AtomicReference<Boolean>()
+        val failure = AtomicReference<Throwable>()
+        every { gateway.bind(any()) } answers {
+            if (first.compareAndSet(true, false)) {
+                entered.countDown()
+                check(proceed.await(10, TimeUnit.SECONDS))
+            }
+            callOriginal()
+        }
+        val starter = thread {
+            try { result.set(manager.startServer()) } catch (e: Throwable) { failure.set(e) }
+        }
+        try {
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            manager.stopServer()
+            manager.releaseAwayOrigin()
+        } finally {
+            proceed.countDown()
+            starter.join(10_000)
+        }
+        assertFalse(starter.isAlive)
+        assertNull(failure.get())
+        assertEquals(false, result.get(), "the stopped generation must be rejected")
+        assertNull(gateway.boundPort, "a canceled start bound a temporary origin after Stop had already tried to release it")
+    }
+
+    @Test
+    fun stoppedInheritedStartMustNotRebindAfterRelease() {
+        val home = freePort()
+        stored = home
+        val holder = hold(home)
+        val gateway = spyk(EditorGateway()).also { gateways += it }
+        val temporary = freePort()
+        gateway.bind(temporary)
+        val manager = manager(gateway)
+        val entered = CountDownLatch(1)
+        val proceed = CountDownLatch(1)
+        val result = AtomicReference<Boolean>()
+        val failure = AtomicReference<Throwable>()
+        every { gateway.bind(any()) } answers {
+            entered.countDown()
+            check(proceed.await(10, TimeUnit.SECONDS))
+            callOriginal()
+        }
+        val starter = thread {
+            try { result.set(manager.startServer()) } catch (e: Throwable) { failure.set(e) }
+        }
+        try {
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            manager.stopServer()
+            manager.releaseAwayOrigin()
+            assertNull(gateway.boundPort, "Stop must first release the inherited temporary listener")
+            holder.close()
+        } finally {
+            proceed.countDown()
+            starter.join(10_000)
+        }
+        assertFalse(starter.isAlive)
+        assertNull(failure.get())
+        assertEquals(false, result.get())
+        assertTrue(PortFinder.isPortAvailable(home), "home is free while the refused temporary bind remains")
+        assertNull(gateway.boundPort, "the stopped start recreated an inherited listener after Stop released it")
+    }
+
+    @Test
+    fun stoppedInheritedStartLeavesTheListenerItDidNotOpen() {
+        // The other side of the row above: a start that found a temporary listener bound and is
+        // refused by a stop that did not release it (a stop other than the notification's) must
+        // not take that listener away; the process keeps it until such a release.
+        val home = freePort()
+        stored = home
+        hold(home)
+        val gateway = spyk(EditorGateway()).also { gateways += it }
+        val temporary = freePort()
+        gateway.bind(temporary)
+        val manager = manager(gateway)
+        val entered = CountDownLatch(1)
+        val proceed = CountDownLatch(1)
+        val result = AtomicReference<Boolean>()
+        val failure = AtomicReference<Throwable>()
+        every { gateway.bind(any()) } answers {
+            entered.countDown()
+            check(proceed.await(10, TimeUnit.SECONDS))
+            callOriginal()
+        }
+        val starter = thread {
+            try { result.set(manager.startServer()) } catch (e: Throwable) { failure.set(e) }
+        }
+        try {
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            manager.stopServer()
+            assertEquals(temporary, gateway.boundPort, "this stop releases nothing")
+        } finally {
+            proceed.countDown()
+            starter.join(10_000)
+        }
+        assertFalse(starter.isAlive)
+        assertNull(failure.get())
+        assertEquals(false, result.get())
+        assertEquals(temporary, gateway.boundPort, "a refused start released a listener it did not open")
+    }
+
+    private fun verifyReplacementWaitsForOldRefusal(freeHome: Boolean) {
+        val home = freePort()
+        stored = home
+        val holder = hold(home)
+        val gateway = spyk(EditorGateway()).also { gateways += it }
+        val old = manager(gateway)
+        val entered = CountDownLatch(1)
+        val proceed = CountDownLatch(1)
+        val first = AtomicBoolean(true)
+        val oldResult = AtomicReference<Boolean>()
+        val newResult = AtomicReference<Boolean>()
+        val failure = AtomicReference<Throwable>()
+        every { gateway.bind(any()) } answers {
+            val bound = callOriginal()
+            if (first.compareAndSet(true, false)) {
+                entered.countDown()
+                check(proceed.await(10, TimeUnit.SECONDS))
+            }
+            bound
+        }
+        val starter = thread {
+            try { oldResult.set(old.startServer()) } catch (e: Throwable) { failure.set(e) }
+        }
+        val replacement = manager(gateway)
+        var replacementThread: Thread? = null
+        try {
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            old.stopServer()
+            old.releaseAwayOrigin()
+            assertNull(gateway.boundPort)
+            if (freeHome) holder.close()
+            val waiting = thread {
+                try { newResult.set(start(replacement)) } catch (e: Throwable) { failure.set(e) }
+            }
+            replacementThread = waiting
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (waiting.state != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.sleep(1)
+            assertEquals(Thread.State.BLOCKED, waiting.state)
+            assertTrue(waiting.stackTrace.any {
+                it.className == ProcessManager::class.java.name && it.methodName == "startServer"
+            }, "the replacement must wait in the process-wide start lock")
+            assertNull(gateway.boundPort, "replacement bound before the old start finished cleanup")
+        } finally {
+            proceed.countDown()
+            starter.join(10_000)
+            replacementThread?.join(10_000)
+        }
+        assertFalse(starter.isAlive)
+        assertFalse(replacementThread?.isAlive == true)
+        assertNull(failure.get())
+        assertEquals(false, oldResult.get())
+        assertEquals(true, newResult.get())
+        assertEquals(replacement.port, gateway.boundPort)
+        if (freeHome) assertEquals(home, replacement.port) else assertNotEquals(home, replacement.port)
+        assertEquals(if (freeHome) 0 else home, replacement.takeAwayFromHome())
+    }
+
+    @Test
+    fun replacementAwayStartWaitsForOldRefusalAndKeepsItsListener() = verifyReplacementWaitsForOldRefusal(false)
+
+    @Test
+    fun replacementHomeWaitsForOldRefusalAndHasNoAwayNotice() = verifyReplacementWaitsForOldRefusal(true)
+
+    private fun verifyHomeTakenAfterSurvivorRelease(takeAwayToo: Boolean) {
+        val home = freePort()
+        stored = home
+        val holder = hold(home)
+        val away = freePort()
+        val gateway = spyk(EditorGateway()).also { gateways += it }
+        gateway.bind(away)
+        gateway.noteAwayFromHome(home)
+        val manager = manager(gateway)
+        manager.portField = away
+        holder.close()
+        every { gateway.release(away) } answers {
+            val released = callOriginal()
+            if (released) {
+                hold(home)
+                if (takeAwayToo) hold(away)
+            }
+            released
+        }
+        val leave = ProcessManager::class.java.getDeclaredMethod(
+            "leaveUnadoptedSurvivorsPort", EditorGateway::class.java, Int::class.javaPrimitiveType,
+        ).apply { isAccessible = true }
+        assertEquals(true, leave.invoke(manager, gateway, home))
+        assertEquals(manager.port, gateway.boundPort)
+        assertNotEquals(home, manager.port)
+        if (takeAwayToo) assertNotEquals(away, manager.port) else assertEquals(away, manager.port)
+        assertEquals(home, stored)
+        assertEquals(0, writes)
+        assertEquals(home, manager.takeAwayFromHome())
+        assertEquals(0, manager.takeAwayFromHome())
+    }
+
+    @Test
+    fun homeTakenAfterSurvivorReleaseFallsBackToThePreviousPort() = verifyHomeTakenAfterSurvivorRelease(false)
+
+    @Test
+    fun homeAndAwayTakenAfterReleaseFallBackToAnotherPort() = verifyHomeTakenAfterSurvivorRelease(true)
+
+    @Test
+    fun changingOtherHoldersChangesTheTemporaryOrigin() {
+        val home = freePort()
+        stored = home
+        hold(home)
+        val firstGateway = gateway()
+        val first = manager(firstGateway)
+        assertTrue(start(first))
+        val temporary = first.port
+        endProcess(first, firstGateway)
+        hold(temporary)
+        val second = manager(gateway())
+        assertTrue(start(second))
+        assertNotEquals(temporary, second.port, "the temporary origin is stable only while the set of busy ports is stable")
+        assertEquals(home, stored)
+    }
+
+    @Test
+    fun anExistingOutsideRangeHomeIsPreserved() {
+        val home = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        assertTrue(home !in 13337 until 13401)
+        stored = home
+        val manager = manager(gateway())
+        assertTrue(start(manager))
+        assertEquals(home, manager.port)
+        assertEquals(home, stored)
+        assertEquals(0, manager.takeAwayFromHome())
+    }
+
+    @Test
+    fun allScanPortsBusyLeavesFreshHomeUnset() {
+        for (port in 13337 until 13401) {
+            try { hold(port) } catch (_: java.net.BindException) { }
+        }
+        val manager = manager(gateway())
+        assertTrue(start(manager))
+        assertTrue(manager.port !in 13337 until 13401)
+        assertEquals(0, stored)
+        assertEquals(0, manager.takeAwayFromHome())
+    }
+
+    @Test
+    fun unconsumedAwayNoticeSurvivesCachedServiceRecreation() {
+        val home = freePort()
+        stored = home
+        hold(home)
+        val gateway = gateway()
+        val first = manager(gateway)
+        assertTrue(start(first))
+        assertNotEquals(home, first.port)
+        first.stopServer()
+        val replacement = manager(gateway)
+        assertTrue(start(replacement))
+        assertEquals(home, replacement.takeAwayFromHome(),
+            "the first page after a service recreation must not silently lose its pending away notice")
+    }
+
 }

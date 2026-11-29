@@ -46,11 +46,39 @@ const printed = [];
 // extension host in one table, and one made without an id is numbered per host,
 // so the first such item of a web extension took this item's slot.
 const statusItemArgs = [];
+// What the Antigravity offer reads and writes: which extensions are installed, the machine setting, the
+// configuration writes it made and the commands it ran, whether the workbench refuses the write, and the
+// language the window is in. A case sets these before it activates.
+const world = { installed: new Set(), runEngine: undefined, updates: [], executed: [], onExtensionsChange: null, answer: undefined, refuseWrite: null, locale: 'en' };
+// vscode.l10n.t as the extension host answers it: the extension's bundle for the window's language when
+// there is one, the English text otherwise, with {0} filled in.
+const l10nDir = path.join(path.dirname(EXTENSION), 'l10n');
+function translate(message, ...args) {
+    const bundle = path.join(l10nDir, `bundle.l10n.${world.locale}.json`);
+    const text = (world.locale !== 'en' && fs.existsSync(bundle) && JSON.parse(fs.readFileSync(bundle, 'utf8'))[message]) || message;
+    return text.replace(/\{(\d+)\}/g, (all, n) => (args[n] === undefined ? all : String(args[n])));
+}
 const vscodeStub = {
+    l10n: { t: translate },
+    ConfigurationTarget: { Global: 1, Workspace: 2 },
+    extensions: {
+        getExtension: (id) => (world.installed.has(id.toLowerCase()) ? { id } : undefined),
+        onDidChange: (listener) => { world.onExtensionsChange = listener; return { dispose() {} }; },
+    },
+    workspace: {
+        getConfiguration: (section) => ({
+            get: (key) => (section === 'vscodroid.antigravity' && key === 'runEngine' ? world.runEngine : undefined),
+            update: (key, value, target) => {
+                world.updates.push([section, key, value, target]);
+                return world.refuseWrite ? Promise.reject(new Error(world.refuseWrite)) : Promise.resolve();
+            },
+        }),
+    },
     StatusBarAlignment: { Left: 1, Right: 2 },
     ThemeColor: class { constructor(id) { this.id = id; } },
     commands: {
         registerCommand: (id, fn) => { commands.set(id, fn); return { dispose() {} }; },
+        executeCommand: (id) => { world.executed.push(id); return Promise.resolve(); },
     },
     window: {
         createStatusBarItem: (...args) => { statusItemArgs.push(args); return { show() {}, hide() {}, dispose() {} }; },
@@ -67,7 +95,7 @@ const vscodeStub = {
         // stood beside 'Show Details' on both tiers, and a stub that dropped the
         // items could not tell a notification offering a signal from one that
         // does not.
-        showWarningMessage: (message, ...items) => { shown.push({ level: 'warning', message, items }); return Promise.resolve(undefined); },
+        showWarningMessage: (message, ...items) => { shown.push({ level: 'warning', message, items }); return Promise.resolve(items.includes(world.answer) ? world.answer : undefined); },
         showErrorMessage: (message, ...items) => { shown.push({ level: 'error', message, items }); return Promise.resolve(undefined); },
         showInformationMessage: (message) => { shown.push({ level: 'info', message }); return Promise.resolve(undefined); },
     },
@@ -510,15 +538,160 @@ function snapshot(total, terminals, langservers, budget = { idle: 5, soft: 8, er
     );
 }
 
+// A backward clock change cannot turn a stopped writer's old file live again.
+{
+    const tmp = fs.mkdtempSync(path.join(BASE_TMP, 'vscodroid-clock-'));
+    const file = path.join(tmp, 'vscodroid-processes.json');
+    const writtenAt = 1800000000000;
+    const content = JSON.stringify({ ...snapshot(20, 9, 6), timestamp: writtenAt });
+    fs.writeFileSync(file, content);
+    const originalNow = Date.now;
+    const originalInterval = global.setInterval;
+    const originalClear = global.clearInterval;
+    const originalItem = vscodeStub.window.createStatusBarItem;
+    const originalTmp = process.env.TMPDIR;
+    let now = writtenAt + 60000;
+    let poll;
+    let item;
+    let extension;
+    try {
+        Date.now = () => now;
+        global.setInterval = (callback) => { poll = callback; return 1; };
+        global.clearInterval = () => {};
+        vscodeStub.window.createStatusBarItem = (...args) => (item = originalItem(...args));
+        process.env.TMPDIR = tmp;
+        shown.length = 0;
+        delete require.cache[require.resolve(EXTENSION)];
+        extension = require(EXTENSION);
+        extension.activate({ subscriptions: [] });
+        const limit = extension.STALE_AFTER_MS;
+        const observed = [];
+        for (const age of [60000, -3600000, -3480000, -1, 0, limit, limit + 1]) {
+            now = writtenAt + age;
+            const before = shown.length;
+            poll();
+            commands.get('vscodroid.showProcesses')();
+            observed.push({
+                age, text: item.text, notifications: shown.length - before,
+                staleDetails: /^No process data/.test(printed[0]),
+            });
+            assert.strictEqual(fs.readFileSync(file, 'utf8'), content, 'the stopped writer changed its file');
+        }
+        console.log('snapshot clock observations: ' + JSON.stringify(observed));
+        assert.deepStrictEqual(observed, [
+            { age: 60000, text: '$(pulse) --', notifications: 0, staleDetails: true },
+            { age: -3600000, text: '$(pulse) --', notifications: 0, staleDetails: true },
+            { age: -3480000, text: '$(pulse) --', notifications: 0, staleDetails: true },
+            { age: -1, text: '$(pulse) --', notifications: 0, staleDetails: true },
+            { age: 0, text: '$(pulse) 20', notifications: 1, staleDetails: false },
+            { age: limit, text: '$(pulse) 20', notifications: 0, staleDetails: false },
+            { age: limit + 1, text: '$(pulse) --', notifications: 0, staleDetails: true },
+        ], 'a future snapshot was presented as a live count');
+    } finally {
+        if (extension) extension.deactivate();
+        Date.now = originalNow;
+        global.setInterval = originalInterval;
+        global.clearInterval = originalClear;
+        vscodeStub.window.createStatusBarItem = originalItem;
+        if (originalTmp === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = originalTmp;
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+}
+
+// No snapshot at all is no live count either, once the writer has had time to write one.
+//
+// An adopted editor server runs no monitor, since the monitor lives in the bootstrap that
+// died, and TMPDIR can be emptied under it: Clear Caches empties it, and Android may
+// reclaim the cache directory it sits in. A page loaded then never reads a snapshot, and
+// the status item said 'loading...' for as long as the page stayed open. After the same
+// three missed writes that mark a stopped writer, it says what the stale guard says.
+//
+// NEGATIVE CONTROL: put the condition in poll() back to `lastSnapshot && isStale(lastSnapshot)`
+// and the second observation goes red.
+{
+    const tmp = fs.mkdtempSync(path.join(BASE_TMP, 'vscodroid-empty-'));
+    const originalNow = Date.now;
+    const originalInterval = global.setInterval;
+    const originalItem = vscodeStub.window.createStatusBarItem;
+    const originalTmp = process.env.TMPDIR;
+    const startedAt = originalNow();
+    let now = startedAt;
+    let poll;
+    let item;
+    let extension;
+    try {
+        Date.now = () => now;
+        global.setInterval = (callback) => { poll = callback; return 1; };
+        vscodeStub.window.createStatusBarItem = (...args) => (item = originalItem(...args));
+        process.env.TMPDIR = tmp;
+        shown.length = 0;
+        delete require.cache[require.resolve(EXTENSION)];
+        extension = require(EXTENSION);
+        extension.activate({ subscriptions: [] });
+        const limit = extension.STALE_AFTER_MS;
+        const observed = [];
+        for (const age of [limit, limit + 1]) {
+            now = startedAt + age;
+            poll();
+            observed.push({ age, text: item.text, noData: /^VSCodroid Process Monitor: no process data/.test(item.tooltip) });
+        }
+        assert.deepStrictEqual(observed, [
+            { age: limit, text: '$(pulse) --', noData: false },
+            { age: limit + 1, text: '$(pulse) --', noData: true },
+        ], 'with no snapshot ever written the status item went on saying it was loading: ' + JSON.stringify(observed));
+        assert.deepStrictEqual(shown, [], 'a page with no snapshot raised a notification');
+    } finally {
+        if (extension) extension.deactivate();
+        Date.now = originalNow;
+        global.setInterval = originalInterval;
+        vscodeStub.window.createStatusBarItem = originalItem;
+        if (originalTmp === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = originalTmp;
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+}
+
+// The heap ceiling is read each time the editor server starts, not when the app opens:
+// reopening the app while its notification keeps the server running applies nothing, and
+// a restart after a crash applies it with no app restart at all. So the setting says how
+// to apply it now, by the notification's own Stop Server button, in every language, and
+// the button's name is read from the strings the notification draws it with.
+//
+// NEGATIVE CONTROL: put back "Takes effect the next time the app is started" in any
+// package.nls file and this goes red for that file.
+{
+    const RES = path.join(__dirname, '../android/app/src/main/res');
+    const stopLabel = (locale) => {
+        const qualifier = locale ? '-' + locale.replace(/-([a-z]+)$/, (all, region) => '-r' + region.toUpperCase()) : '';
+        const strings = fs.readFileSync(path.join(RES, `values${qualifier}`, 'strings.xml'), 'utf8');
+        const found = /<string name="action_stop">([^<]+)<\/string>/.exec(strings);
+        assert.ok(found, `values${qualifier}/strings.xml has no action_stop, so this cannot say what the button is called`);
+        return found[1];
+    };
+    const files = fs.readdirSync(path.dirname(EXTENSION)).filter((f) => /^package\.nls(\.[a-z-]+)?\.json$/.test(f)).sort();
+    assert.strictEqual(files.length, 14, `expected the English base and 13 translations, found ${files.join(', ')}`);
+    const wrong = files.filter((file) => {
+        const text = JSON.parse(fs.readFileSync(path.join(path.dirname(EXTENSION), file), 'utf8'))['config.server.heapCeilingMb'] || '';
+        return !text.includes(stopLabel(file.slice(12, -5))) || /next time the app is started/.test(text);
+    });
+    assert.deepStrictEqual(
+        wrong, [],
+        'the heap ceiling setting does not say it takes effect when the editor server next starts, by the ' +
+            'notification\'s Stop Server, in: ' + wrong.join(', '),
+    );
+}
+
 // The details view promises no reclaim, even off a snapshot that still names one.
 //
 // `budget.reclaim` was the count at which process-monitor.js signalled idle
 // language servers, and the view rendered it on the budget line and in the
 // advice as the one number that made something happen on its own. The signal is
 // gone because it freed nothing, but a snapshot written by the previous build
-// can still be on disk in TMPDIR, which is never cleared, and the first poll
-// after an upgrade reads it: naming the threshold then promises an action
-// nothing takes. The advice names what does free a slot instead.
+// can still be on disk in TMPDIR, which an upgrade leaves in place (only Clear
+// Caches, or Android reclaiming the cache directory it sits in, empties it), and
+// the first poll after an upgrade reads it: naming the threshold then promises an
+// action nothing takes. The advice names what does free a slot instead.
 //
 // NEGATIVE CONTROL: render `s.budget.reclaim` on the budget line again and the
 // first assertion goes red.
@@ -631,6 +804,290 @@ assert.ok(
     'the status bar item is made without an id, so it shares a slot with another extension ' +
     'host\'s item: ' + JSON.stringify(statusItemArgs[0]),
 );
+
+// Zero-block filesystems (or virtual filesystems reporting totalMB === 0) must not
+// produce NaN% in the storage tooltip.
+{
+    const tmp = fs.mkdtempSync(path.join(BASE_TMP, 'vscodroid-statfs-'));
+    const originalStatfs = fs.statfsSync;
+    const originalItem = vscodeStub.window.createStatusBarItem;
+    const originalTmp = process.env.TMPDIR;
+    const originalHome = process.env.HOME;
+    const renderTooltip = (statResult) => {
+        let item;
+        fs.statfsSync = () => statResult;
+        vscodeStub.window.createStatusBarItem = (...args) => (item = originalItem(...args));
+        process.env.TMPDIR = tmp;
+        process.env.HOME = tmp;
+        fs.writeFileSync(path.join(tmp, 'vscodroid-processes.json'), JSON.stringify(snapshot(3, 1, 0)));
+        delete require.cache[require.resolve(EXTENSION)];
+        const extension = require(EXTENSION);
+        extension.activate({ subscriptions: [] });
+        extension.deactivate();
+        return item.tooltip;
+    };
+    try {
+        const zeroBlocks = renderTooltip({ blocks: 0, bavail: 0, bsize: 4096 });
+        assert.ok(
+            !zeroBlocks.includes('NaN'),
+            `zero-block statfs produced NaN in tooltip: ${zeroBlocks}`,
+        );
+        assert.match(
+            zeroBlocks, /Storage: 0 MB free \(0% used\)/,
+            `zero-block statfs did not format storage usage as 0%: ${zeroBlocks}`,
+        );
+        const normal = renderTooltip({ blocks: 100000, bavail: 25000, bsize: 4096 });
+        assert.match(
+            normal, /Storage: 102 MB free \(75% used\)/,
+            `positive-block statfs did not format storage usage accurately: ${normal}`,
+        );
+    } finally {
+        fs.statfsSync = originalStatfs;
+        vscodeStub.window.createStatusBarItem = originalItem;
+        if (originalTmp === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = originalTmp;
+        if (originalHome === undefined) delete process.env.HOME;
+        else process.env.HOME = originalHome;
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+}
+
+// The Antigravity engine is off until the person turns on a machine setting, and the extension's own
+// failure with the setting off is a spawn error that names no setting. So the offer is made when the
+// extension is installed and the setting is off, once per window, also when the extension is installed
+// later; turning it on writes the machine setting and reloads the window, and nothing else does. A write
+// the workbench refuses is said, not dropped; "Don't Show Again" holds across windows until the setting
+// is turned on; and the offer is in the window's language.
+const TURN_ON = 'Turn On and Reload';
+const MISMATCH = 'The setting Antigravity: Run Engine shows as on, but VSCodroid reads it as off in {0}, so the Google Antigravity engine stays off. VSCodroid reads nothing from that file when it has an error VS Code works around, such as a missing comma, when it is larger than 1 MiB, or when its nesting is more than 64 levels deep. Correct the file, then reload the window.';
+const NEVER = "Don't Show Again";
+const DECLINED = 'antigravity.engineOfferDeclined';
+// Recorded only while these cases run, and refused in every one of them: an offer whose promise rejects
+// unhandled is a button that silently does nothing.
+const unhandled = [];
+const recordUnhandled = (e) => { unhandled.push(String(e && e.message)); };
+process.on('unhandledRejection', recordUnhandled);
+// What platform-fix.js leaves on the extension host's global: its own reading of the setting and the file it
+// reads it from. Absent where the shim is not loaded, as in every activation before these cases.
+const ENGINE_GATE = Symbol.for('vscodroid.engineGate');
+const SETTINGS_FILE = '/data/user/0/com.vscodroid/files/home/.vscodroid/data/Machine/settings.json';
+async function antigravityOffer({ installed, runEngine, answer, installLater = false, state = new Map(), refuseWrite = null, locale = 'en', gateReads = undefined, turnedOffLater = false }) {
+    if (gateReads === undefined) delete globalThis[ENGINE_GATE];
+    else globalThis[ENGINE_GATE] = { engineTurnedOn: () => gateReads, settingsFile: SETTINGS_FILE };
+    world.installed = new Set(installed && !installLater ? ['google.google-antigravity'] : []);
+    world.runEngine = runEngine;
+    world.answer = answer;
+    world.refuseWrite = refuseWrite;
+    world.locale = locale;
+    world.updates = [];
+    world.executed = [];
+    world.onExtensionsChange = null;
+    const tmp = fs.mkdtempSync(path.join(BASE_TMP, 'vscodroid-ext-'));
+    process.env.TMPDIR = tmp;
+    shown.length = 0;
+    delete require.cache[require.resolve(EXTENSION)];
+    const extension = require(EXTENSION);
+    const globalState = {
+        get: (key) => state.get(key),
+        update: (key, value) => { if (value === undefined) state.delete(key); else state.set(key, value); return Promise.resolve(); },
+    };
+    const context = { subscriptions: [], globalState };
+    extension.activate(context);
+    if (installLater) {
+        assert.strictEqual(shown.filter((m) => /Antigravity/.test(m.message)).length, 0, 'the offer was made with the extension not installed');
+        world.installed.add('google.google-antigravity');
+        world.onExtensionsChange();
+    }
+    // The person unticks the setting in this window; the engine runs on until a reload.
+    if (turnedOffLater) world.runEngine = false;
+    // A second change of the extensions must not ask again in the same window.
+    if (world.onExtensionsChange) world.onExtensionsChange();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    extension.deactivate();
+    fs.rmSync(tmp, { recursive: true, force: true });
+    assert.deepStrictEqual(unhandled, [], `an offer's promise was rejected and nothing handled it (answer ${JSON.stringify(answer)})`);
+    return {
+        offers: shown.filter((m) => m.level === 'warning' && /Antigravity/.test(m.message)),
+        errors: shown.filter((m) => m.level === 'error'),
+        updates: world.updates.slice(),
+        executed: world.executed.slice(),
+        state,
+    };
+}
+
+(async () => {
+    const quiet = await antigravityOffer({ installed: false, runEngine: undefined });
+    assert.strictEqual(quiet.offers.length, 0, 'the offer was made with the Antigravity extension not installed');
+
+    const on = await antigravityOffer({ installed: true, runEngine: true });
+    assert.strictEqual(on.offers.length, 0, 'the offer was made with the setting already on');
+
+    // VS Code reads the settings file more leniently than the gate that starts the engine: a file with an error it
+    // works around (a missing comma), or one past the size or the nesting the gate reads, shows the box ticked
+    // while the engine stays off, and the extension's panel then fails with a spawn error that names no setting.
+    // So the two readings are compared, and when they disagree the person is told, once per window, which file to
+    // correct. Nothing is said when they agree, nor where the gate is not there to ask.
+    const agree = await antigravityOffer({ installed: true, runEngine: true, gateReads: true });
+    assert.deepStrictEqual(agree.offers, [], 'a notice was shown with VS Code and the gate both reading the setting as on');
+    // An engine started in this window runs until the window reloads, so unticking the setting and then
+    // installing or enabling any extension must not bring the offer that says the engine is kept off.
+    const turnedOff = await antigravityOffer({ installed: true, runEngine: true, gateReads: true, turnedOffLater: true });
+    assert.deepStrictEqual(turnedOff.offers, [], 'the engine started in this window and the offer then said VSCodroid keeps it off');
+    const disagree = await antigravityOffer({ installed: true, runEngine: true, gateReads: false });
+    assert.strictEqual(disagree.offers.length, 1, 'VS Code reads the setting as on and the gate as off, and the person was told nothing (or more than once): ' + disagree.offers.length);
+    assert.ok(disagree.offers[0].message.includes(SETTINGS_FILE), 'the notice does not name the file to correct: ' + disagree.offers[0].message);
+    assert.deepStrictEqual([disagree.offers[0].items, disagree.updates, disagree.executed], [[], [], []], 'the notice offered, wrote or ran something');
+    const notInstalled = await antigravityOffer({ installed: false, runEngine: true, gateReads: false });
+    assert.deepStrictEqual(notInstalled.offers, [], 'a notice about the engine was shown with the Antigravity extension not installed');
+    const mismatchDe = await antigravityOffer({ installed: true, runEngine: true, gateReads: false, locale: 'de' });
+    const germanBundle = JSON.parse(fs.readFileSync(path.join(path.dirname(EXTENSION), 'l10n/bundle.l10n.de.json'), 'utf8'));
+    assert.strictEqual(mismatchDe.offers.length, 1);
+    assert.ok(germanBundle[MISMATCH], 'the German bundle has no text for the notice');
+    assert.strictEqual(mismatchDe.offers[0].message, germanBundle[MISMATCH].replace('{0}', SETTINGS_FILE), 'the notice was not shown in German');
+    delete globalThis[ENGINE_GATE];
+
+    const dismissed = await antigravityOffer({ installed: true, runEngine: false, answer: undefined });
+    assert.strictEqual(dismissed.offers.length, 1, 'the offer was not made once: ' + dismissed.offers.length);
+    assert.deepStrictEqual(dismissed.offers[0].items, [TURN_ON, NEVER]);
+    assert.ok(/other apps on this phone/.test(dismissed.offers[0].message), 'the offer does not say what turning the engine on exposes');
+    assert.deepStrictEqual([dismissed.updates, dismissed.executed, [...dismissed.state]], [[], [], []], 'a dismissed offer changed a setting, reloaded the window or was kept from coming back');
+
+    const accepted = await antigravityOffer({ installed: true, runEngine: undefined, answer: TURN_ON });
+    assert.deepStrictEqual(accepted.updates, [['vscodroid.antigravity', 'runEngine', true, 1]], 'accepting did not write the machine setting through the user target');
+    assert.deepStrictEqual(accepted.executed, ['workbench.action.reloadWindow'], 'accepting did not reload the window, so the engine is not started');
+
+    const later = await antigravityOffer({ installed: true, runEngine: false, installLater: true });
+    assert.strictEqual(later.offers.length, 1, 'installing the extension after the window loaded was not followed by one offer: ' + later.offers.length);
+
+    // The workbench refuses an extension's write to a settings file it cannot parse, and reports nothing.
+    const reason = 'Unable to write into remote user settings. Please open the remote user settings file to correct errors/warnings in it and try again.';
+    const refused = await antigravityOffer({ installed: true, runEngine: false, answer: TURN_ON, refuseWrite: reason });
+    assert.strictEqual(refused.errors.length, 1, 'a refused write was not shown: ' + JSON.stringify(refused.errors));
+    assert.ok(refused.errors[0].message.includes(reason), 'the error does not say why: ' + refused.errors[0].message);
+    assert.deepStrictEqual(refused.executed, [], 'the window was reloaded although the setting was not written');
+
+    // "Don't Show Again" lasts across windows, and only while the setting stays off.
+    const state = new Map();
+    const never = await antigravityOffer({ installed: true, runEngine: false, answer: NEVER, state });
+    assert.deepStrictEqual([never.offers.length, never.updates, [...state]], [1, [], [[DECLINED, true]]], 'declining for good was not remembered, or changed the setting');
+    const next = await antigravityOffer({ installed: true, runEngine: false, state });
+    assert.strictEqual(next.offers.length, 0, 'the offer came back in the next window after "Don\'t Show Again"');
+    await antigravityOffer({ installed: true, runEngine: true, state });
+    assert.deepStrictEqual([...state], [], 'turning the setting on did not forget "Don\'t Show Again"');
+    const offAgain = await antigravityOffer({ installed: true, runEngine: false, state });
+    assert.strictEqual(offAgain.offers.length, 1, 'a person who turned the setting on and off again was not told again');
+
+    // In the window's language, the buttons included, and a translated answer still does what it says.
+    const german = JSON.parse(fs.readFileSync(path.join(path.dirname(EXTENSION), 'l10n/bundle.l10n.de.json'), 'utf8'));
+    const de = await antigravityOffer({ installed: true, runEngine: false, answer: german[TURN_ON], locale: 'de' });
+    assert.strictEqual(de.offers.length, 1);
+    assert.strictEqual(de.offers[0].message, german[dismissed.offers[0].message], 'the offer was not shown in German');
+    assert.deepStrictEqual(de.offers[0].items, [german[TURN_ON], german[NEVER]], 'the buttons were not shown in German');
+    assert.deepStrictEqual(de.executed, ['workbench.action.reloadWindow'], 'the German button did not turn the engine on');
+
+    // Non-English locale rendering for the monitor's own UI: status bar tooltip, type labels,
+    // tiered notification + localized Show Details button, and process tree output.
+    {
+        const jaBundle = JSON.parse(fs.readFileSync(path.join(path.dirname(EXTENSION), 'l10n/bundle.l10n.ja.json'), 'utf8'));
+        const tmp = fs.mkdtempSync(path.join(BASE_TMP, 'vscodroid-ja-'));
+        const originalItem = vscodeStub.window.createStatusBarItem;
+        const originalTmp = process.env.TMPDIR;
+        const originalHome = process.env.HOME;
+        const originalStatfs = fs.statfsSync;
+        let item;
+        world.locale = 'ja';
+        world.installed = new Set();
+        world.answer = jaBundle['Show Details'];
+        try {
+            fs.statfsSync = () => ({ blocks: 100000, bavail: 25000, bsize: 4096 });
+            vscodeStub.window.createStatusBarItem = (...args) => (item = originalItem(...args));
+            process.env.TMPDIR = tmp;
+            process.env.HOME = tmp;
+            const snap = snapshot(10, 3, 2);
+            snap.tree[3].idle = true;
+            fs.writeFileSync(path.join(tmp, 'vscodroid-processes.json'), JSON.stringify(snap));
+            shown.length = 0;
+            printed.length = 0;
+            delete require.cache[require.resolve(EXTENSION)];
+            const extension = require(EXTENSION);
+            extension.activate({ subscriptions: [] });
+            await new Promise((resolve) => setImmediate(resolve));
+            extension.deactivate();
+
+            assert.strictEqual(item.name, jaBundle['Process Monitor'], 'status bar name was not localized in Japanese');
+            assert.ok(
+                item.tooltip.includes(jaBundle['Phantom processes: {0}'].replace('{0}', '10')),
+                'status bar tooltip header was not localized in Japanese: ' + item.tooltip,
+            );
+            assert.ok(
+                item.tooltip.includes(jaBundle['terminal']) && item.tooltip.includes(jaBundle['language server']),
+                'status bar tooltip type labels were not localized in Japanese: ' + item.tooltip,
+            );
+            assert.strictEqual(shown.length, 1, 'warning tier was not raised in Japanese');
+            assert.strictEqual(
+                shown[0].message,
+                jaBundle['Phantom processes are adding up; Android may start ending them. The live count is in the status bar.'],
+            );
+            assert.deepStrictEqual(shown[0].items, [jaBundle['Show Details']]);
+            const treeText = printed.join('\n');
+            assert.ok(
+                treeText.includes(jaBundle['Total phantom processes: {0}'].replace('{0}', '10')) &&
+                    treeText.includes(jaBundle['(idle)']) &&
+                    treeText.includes(jaBundle['Recommendations:']),
+                'clicking localized Show Details did not render localized process tree:\n' + treeText,
+            );
+        } finally {
+            world.locale = 'en';
+            world.answer = undefined;
+            fs.statfsSync = originalStatfs;
+            vscodeStub.window.createStatusBarItem = originalItem;
+            if (originalTmp === undefined) delete process.env.TMPDIR;
+            else process.env.TMPDIR = originalTmp;
+            if (originalHome === undefined) delete process.env.HOME;
+            else process.env.HOME = originalHome;
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    }
+
+    // Every language the app ships has the exact same complete key set, non-empty values,
+    // all Antigravity keys, and exact {0}/{1}/{2} placeholder parity across all 13 locales.
+    const antigravityKeys = [dismissed.offers[0].message, TURN_ON, NEVER, 'The Antigravity engine could not be turned on: {0}', MISMATCH];
+    assert.ok(refused.errors[0].message.startsWith(antigravityKeys[3].replace('{0}', '')), 'the error text is not the one the bundles translate');
+    const bundles = fs.readdirSync(path.join(path.dirname(EXTENSION), 'l10n')).sort();
+    const nls = fs.readdirSync(path.dirname(EXTENSION)).filter((f) => /^package\.nls\.[a-z-]+\.json$/.test(f)).map((f) => f.slice(12, -5)).sort();
+    assert.deepStrictEqual(bundles, nls.map((l) => `bundle.l10n.${l}.json`), 'the l10n bundles are not the languages package.nls is translated into');
+    const referenceKeys = Object.keys(german).sort();
+    assert.ok(referenceKeys.length >= 30, `expected all process-monitor UI strings in l10n bundles, found only ${referenceKeys.length}`);
+    for (const key of antigravityKeys) {
+        assert.ok(referenceKeys.includes(key), `missing Antigravity key in reference bundle: ${key}`);
+    }
+    const placeholdersOf = (text) => (text.match(/\{\d+\}/g) || []).sort();
+    for (const file of bundles) {
+        const bundle = JSON.parse(fs.readFileSync(path.join(path.dirname(EXTENSION), 'l10n', file), 'utf8'));
+        assert.deepStrictEqual(Object.keys(bundle).sort(), referenceKeys, `${file} key set drifted from reference bundle`);
+        for (const key of referenceKeys) {
+            assert.ok(typeof bundle[key] === 'string' && bundle[key].trim().length > 0, `${file}: empty value for "${key}"`);
+            assert.deepStrictEqual(
+                placeholdersOf(bundle[key]),
+                placeholdersOf(key),
+                `${file}: placeholder mismatch for "${key}"`,
+            );
+        }
+    }
+    const manifestL10n = JSON.parse(fs.readFileSync(path.join(path.dirname(EXTENSION), 'package.json'), 'utf8')).l10n;
+    assert.strictEqual(manifestL10n, './l10n', 'package.json does not point the extension host at the bundles');
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(path.dirname(EXTENSION), 'package.json'), 'utf8'));
+    const setting = manifest.contributes.configuration.properties['vscodroid.antigravity.runEngine'];
+    assert.deepStrictEqual(
+        [setting && setting.type, setting && setting.default, setting && setting.scope], ['boolean', false, 'machine'],
+        'the engine setting is not a machine setting that is off by default, which is where platform-fix.js reads it',
+    );
+    process.removeListener('unhandledRejection', recordUnhandled);
+    assert.deepStrictEqual(unhandled, [], 'a promise was rejected and nothing handled it');
+    console.log('ok -- the Antigravity engine is offered once per window when its extension is installed and the setting is off, in the window\'s language, a refused write is shown, "Don\'t Show Again" holds until the setting is turned on, and turning it on writes the machine setting and reloads');
+})().catch((e) => { console.error(e); process.exit(1); });
 
 console.log(
     'ok -- both notification tiers say the same thing whatever the counts, stay quiet below ' +

@@ -293,7 +293,7 @@ class WorkspaceUrlRoundTripTest {
     fun `the workspace root is reduced once at navigation, not per request`() {
         val source = SourceScan.read("src/main/kotlin/com/vscodroid/MainActivity.kt")
         val writer = SourceScan.withoutComments(
-            SourceScan.body(source, "private fun rememberWorkspaceFolder("),
+            SourceScan.body(source, "internal fun rememberWorkspaceFolder("),
         )
 
         // Read as one line rather than as one contiguous string: the writer also
@@ -344,7 +344,7 @@ class WorkspaceUrlRoundTripTest {
             ),
         )
 
-        assertTrue(bridge.contains("emptyWindowUrl(url, port)")) {
+        assertTrue(bridge.contains("emptyWindowUrl(url, serverPort)")) {
             "the page-loaded callback no longer asks whether the workbench closed the " +
                 "folder, so the closed state is remembered for as long as the WebView " +
                 "lives and no longer"
@@ -363,7 +363,7 @@ class WorkspaceUrlRoundTripTest {
                 "private fun initBridge(",
             ),
         )
-        val invalid = SourceScan.body(bridge, "else if (isWorkbenchUrl(url, port) &&")
+        val invalid = SourceScan.body(bridge, "else if (isWorkbenchUrl(url, serverPort) &&")
         assertTrue(invalid.contains("openWorkspaceFolder = null"))
         assertTrue(invalid.contains("openWorkspaceRoot = null"))
         assertFalse(invalid.contains("rememberWorkspaceFolder("))
@@ -433,11 +433,9 @@ class WorkspaceUrlRoundTripTest {
      */
     @Test
     fun `a second window is this window`() {
-        val override = SourceScan.withoutComments(
-            SourceScan.body(
-                SourceScan.read("src/main/kotlin/com/vscodroid/MainActivity.kt"),
-                "private fun injectWindowOpenOverride(",
-            ),
+        val override = SourceScan.scriptBody(
+            SourceScan.read("src/main/kotlin/com/vscodroid/MainActivityPageScripts.kt"),
+            "internal fun MainActivity.injectWindowOpenOverride(",
         )
 
         val sameOrigin = override.indexOf("location.origin")
@@ -475,9 +473,9 @@ class WorkspaceUrlRoundTripTest {
      * somewhere other than our origin, makes [emptyWindowUrl] match nothing and
      * the same-origin branch match nothing, silently and in both directions.
      *
-     * Skipped rather than failed when the tree is absent: it is a gitignored
-     * artifact and the unit-test job stubs it, and a silent skip there would read
-     * as a green check of something nothing ran.
+     * Skipped rather than failed in a local checkout without the gitignored
+     * server tree. Both CI unit jobs supply it and reject an unexpected skip;
+     * a silent return would read as a green check of something nothing ran.
      */
     @Test
     fun `the shipped workbench still names the empty window this way`() {

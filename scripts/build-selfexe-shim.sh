@@ -17,14 +17,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
-OUT_DIR="${OUT_DIR:-$ROOT_DIR/android/app/src/main/assets/usr/lib}"
+# Movable through a name of this script's own, never a generic OUT_DIR a shell
+# may have exported for something else.
+OUT_DIR="${SELFEXE_OUT_DIR:-$ROOT_DIR/android/app/src/main/assets/usr/lib}"
 OUT="$OUT_DIR/libselfexe.so"
 
 TARGET=aarch64-linux-android
 # The app's minSdk. Bionic aborts an exec whose LD_PRELOAD names a library with a
 # symbol it lacks, for everything the launcher starts, so a call newer than the
 # oldest supported device has to fail the build here and not the engine there.
-API=30
+API=29
 
 echo "=== selfexe LD_PRELOAD library ==="
 

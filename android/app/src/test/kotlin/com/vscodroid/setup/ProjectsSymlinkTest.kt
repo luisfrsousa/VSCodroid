@@ -21,6 +21,8 @@ import org.junit.jupiter.api.Assumptions.assumeFalse
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -235,6 +237,110 @@ class ProjectsSymlinkTest {
         assertEquals("current workspace bytes", File(link, "current.txt").readText())
         assertEquals("previous workspace bytes", File(previous, "notes.txt").readText())
         verify(exactly = 1) { Os.symlink(target.absolutePath, link.absolutePath) }
+    }
+
+    /** One launch's two repairs, in the order SplashActivity runs them. */
+    private fun launch(sharedStorage: Boolean) {
+        every { context.getExternalFilesDir(null) } returns if (sharedStorage) File(filesDir, "external") else null
+        val setup = FirstRunSetup(context)
+        setup.ensureProjectsDir()
+        setup.createStorageSymlinks()
+    }
+
+    /**
+     * A launch that cannot see shared storage knows nothing new about where the install works.
+     * It used to answer with the internal folder, which made that folder and pointed `~/projects`
+     * at it, and with both folders there and the link naming the internal one, every later launch
+     * read the install as one that had always worked there: the person's folder on shared storage
+     * was left behind for good while `.bashrc` went on exporting it.
+     */
+    @Test
+    fun `a launch that cannot see shared storage leaves an older install on its shared-storage folder`() {
+        val shared = File(filesDir, "external/projects").apply { assertTrue(mkdirs()) }
+        File(shared, "work.txt").writeText("the person's project")
+        Files.createSymbolicLink(link.toPath(), shared.toPath())
+
+        launch(sharedStorage = false)
+        launch(sharedStorage = true)
+
+        assertEquals(shared.absolutePath, Environment.projectsDirFor(context, 34))
+        assertEquals(shared.absolutePath, linkTarget())
+        assertFalse(File(filesDir, "projects").exists(), "a folder the install does not use was made")
+    }
+
+    /**
+     * The link is the record of which folder the install works in, and it is read as one only when it
+     * names a folder called `projects`. `~/projects` is a root the webview serves as a whole, so a link
+     * that something re-pointed at `~` or at a folder of keys must not become the answer on the launch
+     * that cannot see shared storage, where the link is all there is to go on.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = ["home", "home/.ssh", "keys"])
+    fun `a link that names no projects folder is not taken as the record`(target: String) {
+        val named = File(filesDir, target).apply { mkdirs() }
+        Files.createSymbolicLink(link.toPath(), named.toPath())
+        every { context.getExternalFilesDir(null) } returns null
+
+        assertEquals(
+            File(filesDir, "projects").absolutePath,
+            Environment.projectsDirFor(context, 34),
+            "a link to ${named.name} was taken as the projects folder",
+        )
+    }
+
+    /**
+     * Two links the name test above lets through, because it reads the target as written and one link deep: a
+     * `projects` folder inside a sensitive one (`~/.claude/projects` holds Claude Code's session logs), and a
+     * `projects` that is itself a link to `~/.ssh`. Either becomes the projects folder on a launch that cannot see
+     * shared storage, and that folder is a root the webview serves as a whole, so it is left out of the published
+     * roots when it overlaps a location that must stay unreadable.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = ["inside .claude", "through a second link to .ssh"])
+    fun `a projects folder that resolves into a sensitive location is not published`(shape: String) {
+        val home = File(filesDir, "home")
+        val named = if (shape == "inside .claude") {
+            File(home, ".claude/projects").apply { assertTrue(mkdirs()) }
+        } else {
+            File(home, ".ssh").mkdirs()
+            File(home, "x").mkdirs()
+            File(home, "x/projects").also { Files.createSymbolicLink(it.toPath(), File(home, ".ssh").toPath()) }
+        }
+        Files.createSymbolicLink(link.toPath(), named.toPath())
+        every { context.getExternalFilesDir(null) } returns null
+        every { context.dataDir } returns filesDir.parentFile
+        every { context.noBackupFilesDir } returns File(filesDir.parentFile, "no_backup")
+        every { context.cacheDir } returns File(filesDir.parentFile, "cache")
+        assertEquals(named.absolutePath, Environment.projectsDirFor(context, 34), "the fixture did not reach the hole")
+
+        val sensitive = com.vscodroid.webview.sensitiveLocations(context)
+        val published = com.vscodroid.webview.publishedResourceRoots(context)
+
+        val exposed = published.filter { root -> sensitive.any { it == root || it.startsWith("$root/") || root.startsWith("$it/") } }
+        assertEquals(emptyList<String>(), exposed, "a root the webview serves as a whole holds a sensitive location")
+    }
+
+    /**
+     * The other direction: an install that works in the internal folder, with a folder of that
+     * name on shared storage that another app made, stays where it is when its own folder has
+     * been deleted (a terminal can), whether the link spells the folder as written or relative to
+     * `~`, and across a launch that cannot see shared storage.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = ["as written", "relative", "as written, after a launch without shared storage"])
+    fun `an install on its internal folder is not moved onto another app's shared-storage folder`(spelling: String) {
+        val internal = File(filesDir, "projects")
+        val target = if (spelling == "relative") Path.of("../projects") else internal.toPath()
+        Files.createSymbolicLink(link.toPath(), target)
+        assertTrue(File(filesDir, "external/projects").mkdirs(), "could not stage another app's folder")
+
+        if (spelling.endsWith("shared storage")) launch(sharedStorage = false)
+        launch(sharedStorage = true)
+        launch(sharedStorage = true)
+
+        assertEquals(internal.absolutePath, Environment.projectsDirFor(context, 34))
+        assertEquals(internal.absolutePath, linkTarget())
+        assertTrue(internal.isDirectory, "the install's own folder was not made again")
     }
 
     @Test

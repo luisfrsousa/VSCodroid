@@ -16,7 +16,7 @@ because that workflow is `workflow_dispatch` only and runs perhaps once per VS
 Code bump. The failure would have arrived a month later, on the one job whose
 output every release build depends on.
 
-Six assertions:
+Seven assertions:
 
   * at least one workflow, carrying at least one step, was actually read. A
     checker that finds nothing reports nothing, and CI reads the exit code
@@ -31,11 +31,15 @@ Six assertions:
     non-Play toolchain installs verify against;
   * a workflow that can be started by hand AND by something else must not hand
     the hand-started run a write-scoped token. See below;
-  * the steps in REQUIRED_STEPS are still there. They only check something, so
-    a workflow that has lost one parses, loads and runs green, and none of the
-    rules above can see an absence;
+  * the steps in REQUIRED_STEPS are still there, and neither they, the jobs
+    that run them, nor any job those jobs need carry an `if:` or
+    `continue-on-error` that ALLOWED_CONDITIONS does not list. They only check
+    something, so a workflow that has lost one, or skips it, parses, loads and
+    runs green, and none of the rules above can see an absence;
   * a publish never reads the tarball cache: build-vscode-oss.yml hands the
-    shared build `fresh: true`, and that build skips its cache when given it.
+    shared build `fresh: true`, and that build skips its cache when given it;
+  * every `apt-get update` runs under `timeout <seconds>` in a step with
+    `timeout-minutes`, so a stalled mirror cannot spend a job's whole budget.
 
 Both extensions are read. GitHub Actions runs `.yml` and `.yaml` alike, and a
 checker that knows only one of them would go on printing a healthy count while
@@ -145,11 +149,73 @@ PINNED = re.compile(r"@[0-9a-f]{40}$")
 LOCAL_WORKFLOW = re.compile(r"^\./\.github/workflows/[^/]+\.ya?ml$")
 # The one shape of gate the fourth rule accepts: the event named, by equality.
 ALLOWLIST_GATE = re.compile(r"github\.event_name\s*==\s*'[a-z_]+'")
+# The one `if:` the tarball cache may carry. A test that only found `inputs.fresh`
+# in it also passed `${{ inputs.fresh }}`, which skips the cache when it should be
+# read and reads it on a publish, and `${{ !inputs.fresh || true }}`.
+FRESH_SKIP = re.compile(r"\$\{\{\s*!\s*inputs\.fresh\s*\}\}")
+# A package index refresh that a stalled mirror cannot hold. Measured twice on one
+# commit in build.yml: apt fell through to the public archive and sat there with no
+# output until the job's budget was gone. codeoss-build.yml had no bound at all.
+BOUNDED_REFRESH = re.compile(r"\btimeout\s+\d+\s+apt-get update\b")
 
 # Steps that only check something, on the path that publishes the server and the
 # app, matched by name in any job. Delete one and the workflow still loads and
 # runs green. Renaming one means renaming it here too.
+#
+# lint.yml is listed as well. Most of its gates run again on a tag, so one deleted
+# from lint.yml alone left every other rule green: check-build-steps.py asks only
+# whether something runs a checker, and release.yml still did, while every pull
+# request and every push to main had stopped running it.
 REQUIRED_STEPS = {
+    "lint.yml": (
+        "Check the documented build steps match the workflows",
+        "Check every workflow step is runnable and pinned",
+        "Check the gates still refuse what they exist to refuse",
+        "Check the Gradle distribution is pinned to a digest",
+        "Check the bridge API spec matches the registered signatures",
+        "Check local network access survives the targetSdk in use",
+        "Check the privacy policy matches the permissions that ship",
+        "Check no user-facing text is stranded in Kotlin",
+        "Check the lint baseline has not grown",
+        "Check the tree writes plain punctuation",
+        "Check the bundled extensions match the notices",
+        "Check extension extraction recovers after an interrupted copy",
+        "Check the Copilot compile stage leaves a complete SDK directory",
+        "Check the sysroot header patcher rewrites tmpfile and the passwd entry",
+        "Check toolchain argument parsing with the host compiler",
+        "Check the self-exe preload library with the host compiler",
+        "Check the move helper with the host compiler",
+        "Check release version declarations are read exactly",
+        "Check packaging and device maintenance commands offline",
+        "Check native shim behavior",
+        "Check the release refuses a server built from other inputs",
+        "Check no document offers a withdrawn toolchain",
+        "Check the documents quote the sizes the registry records",
+        "Check the documents state the app's current version",
+        "Check the device-test checklist accounts for its own rows",
+        "Check every Markdown table is drawn as written",
+        "Check the instrumented suite matches what documents it",
+        "Check the shipped documents are not dated before their contents",
+        "Check every patch is still readable by git",
+        "Check the device suite can still read what it asserts",
+        "Check the bundled JavaScript runtime",
+        "Run lint",
+    ),
+    "build.yml": (
+        "Download the server for unit tests",
+        "Fetch the server for unit tests",
+        "Copy the server for unit tests",
+        "Run unit tests",
+        "Check unit test skips",
+        "Check every shipped library is attributed",
+        "Check the wheelhouse matches the bundled Python",
+        "Check the bundled extensions match the notices",
+        "Verify assets",
+        "Check the documented binary lists match what is packaged",
+        "Check the monitor recognises the language servers that ship",
+        "Check the welcome screen states nothing that goes stale",
+        "Refuse an asset path that is both a file and a folder",
+    ),
     "codeoss-build.yml": (
         "Verify the server tarball",
     ),
@@ -161,39 +227,128 @@ REQUIRED_STEPS = {
         "Check the published server was built from the same inputs",
         "Check the documented build steps match the workflows",
         "Check every workflow step is runnable and pinned",
+        "Check the bridge API spec matches the registered signatures",
+        "Check local network access survives the targetSdk in use",
+        "Check the privacy policy matches the permissions that ship",
+        "Check no user-facing text is stranded in Kotlin",
+        "Check the lint baseline has not grown",
+        "Check the welcome screen states nothing that goes stale",
+        "Check the bundled extensions match the notices",
+        "Check no document offers a withdrawn toolchain",
+        "Check the documents quote the sizes the registry records",
+        "Check the documents state the app's current version",
+        "Check the tree writes plain punctuation",
+        "Check the device-test checklist accounts for its own rows",
+        "Check the instrumented suite matches what documents it",
+        "Check every Markdown table is drawn as written",
         "Check the Gradle distribution is pinned to a digest",
+        "Check the shipped documents are not dated before their contents",
+        "Check the device suite can still read what it asserts",
+        "Check release version declarations are read exactly",
+        "Check packaging and device maintenance commands offline",
+        "Check native shim behavior",
+        "Check the bundled JavaScript runtime",
+        "Check the gates still refuse what they exist to refuse",
+        "Check the build helpers offline",
         "Fetch Code - OSS server",
+        "Check every shipped library is attributed",
+        "Check the wheelhouse matches the bundled Python",
         "Verify assets",
+        "Check the documented binary lists match what is packaged",
+        "Check the monitor recognises the language servers that ship",
         "Run unit tests",
+        "Check unit test skips",
         "Run lint",
+        "Refuse a dependency Play Console would block",
         "Compile the instrumented tests",
         "Decode keystore",
-        "Check every shipped library is attributed",
+        "Check the documented core sizes against the APK",
         "Check every shipped toolchain library is attributed",
+        "Compare recorded licences against Termux",
         "Refuse an asset the base module and a pack both ship",
+        "Hold the user guide's tool versions to what this build resolved",
         "Check the shipped permissions against the privacy policy",
+        "Refuse an asset path that is both a file and a folder",
+        "Sign toolchain digest manifest",
         "Require every artifact, and report its size",
         "Generate checksums",
     ),
 }
 
+# The `if:` a required step, a job that runs one, or a job such a job needs may
+# carry, by workflow and then by step name or job id, exactly as the workflow
+# writes it. Present is not the same as run: `if: ${{ false }}`, an event the
+# workflow never sees, or `continue-on-error: true` on the step or on its job
+# keeps every name above in place while the check never runs, or runs without
+# failing anything. A skipped job skips every job that needs it, and a skipped
+# job passes a required status check. `continue-on-error` is never allowed.
+ALLOWED_CONDITIONS = {
+    "release.yml": {
+        "Check the tag matches the app version": "github.event_name == 'push'",
+        # The publishing job, whose gate the fourth rule asks about as well.
+        "github-release": "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+    },
+}
 
-def top_level_or(expr: str) -> bool:
-    """Whether `||` appears in `expr` outside every pair of parentheses.
 
-    `||` binds loosest of all in GitHub's expression language, so one outside
-    the parentheses turns whatever allowlist stands beside it into an
-    alternative to it: `github.event_name == 'push' || true` names the event
-    and admits everything. Inside parentheses it is somebody else's disjunction
-    (`== 'push' && (startsWith(a) || startsWith(b))`) and the allowlist still
-    holds over the whole. Innermost groups are removed until none are left,
-    which is enough because the language has no other bracketing.
+def split_boolean(expr: str, operator: str):
+    """Split at an operator outside groups and strings, or reject malformed input."""
+    parts, start, groups, quoted, i = [], 0, [], False, 0
+    while i < len(expr):
+        char = expr[i]
+        if char == "'":
+            if quoted and i + 1 < len(expr) and expr[i + 1] == "'":
+                i += 2  # GitHub expressions escape a quote by doubling it.
+                continue
+            quoted = not quoted
+        elif not quoted:
+            if char in "([":
+                groups.append(char)
+            elif char in ")]":
+                if not groups or groups.pop() != {")": "(", "]": "["}[char]:
+                    return None
+            elif not groups and expr.startswith(operator, i):
+                parts.append(expr[start:i])
+                i += len(operator)
+                start = i
+                continue
+        i += 1
+    if quoted or groups:
+        return None
+    parts.append(expr[start:])
+    return parts
+
+
+def required_event_gate(expr: str) -> bool:
+    """Require a positive event equality in an unavoidable conjunction.
+
+    `${{ }}` may wrap the whole value and nothing else. With any text around it, a trailing
+    newline of a block scalar included, GitHub reads the value as a string, which is always true,
+    so such a value gates nothing and is refused here whatever it says inside.
     """
-    while True:
-        inner = re.sub(r"\([^()]*\)", "", expr)
-        if inner == expr:
-            return "||" in expr
-        expr = inner
+    if "${{" in expr or "}}" in expr:
+        if not (expr.startswith("${{") and expr.endswith("}}") and expr.count("${{") == 1 and expr.count("}}") == 1):
+            return False
+        expr = expr[3:-2]
+    return event_gate_expression(expr.strip())
+
+
+def event_gate_expression(expr: str) -> bool:
+    """[required_event_gate] for an expression with no `${{ }}` around it."""
+    alternatives = split_boolean(expr, "||")
+    if alternatives is None or len(alternatives) != 1:
+        return False
+    terms = split_boolean(expr, "&&")
+    if terms is None:
+        return False
+    if len(terms) > 1:
+        return all(term.strip() for term in terms) and any(event_gate_expression(term.strip()) for term in terms)
+    if expr.startswith("(") and expr.endswith(")"):
+        # Only remove a pair that encloses the whole expression.
+        inner = expr[1:-1]
+        if split_boolean(inner, "&&") is not None:
+            return event_gate_expression(inner.strip())
+    return ALLOWLIST_GATE.fullmatch(expr) is not None
 
 
 def steps_of(doc):
@@ -207,6 +362,68 @@ def missing_steps(doc, names):
     """The names in `names` that no step of `doc` carries."""
     present = {step.get("name") for _, _, step in steps_of(doc)}
     return [name for name in names if name not in present]
+
+
+def conditioned_steps(name, doc, wanted):
+    """Complaints for the steps in `wanted`, and the jobs running them, that may not run.
+
+    `name` is the workflow's file name, the key into ALLOWED_CONDITIONS. A job that calls a
+    local workflow holding required steps runs them too: skipped, it skips them and every
+    job that needs it. So does a job that any of these needs, directly or through another
+    job: skipped, it skips them.
+    """
+    allowed = ALLOWED_CONDITIONS.get(name, {})
+    jobs = doc.get("jobs") or {}
+    holders, queue, seen = [], [], set()
+    for job_name, job in jobs.items():
+        steps = [s for s in job.get("steps") or [] if s.get("name") in wanted]
+        uses = str(job.get("uses", ""))
+        if steps or (uses.startswith("./") and uses.rsplit("/", 1)[-1] in REQUIRED_STEPS):
+            queue.append((job_name, f"job {job_name}"))
+        holders += [(s["name"], f"step {s['name']!r}", s) for s in steps]
+    # Every job that runs a required check is queued before any job it needs, so a job
+    # that is both is named for the check it runs.
+    while queue:
+        job_name, label = queue.pop(0)
+        if job_name in seen or job_name not in jobs:
+            continue
+        seen.add(job_name)
+        holders.append((job_name, label, jobs[job_name]))
+        needs = jobs[job_name].get("needs") or []
+        queue += [(need, f"job {need}, which job {job_name} needs,")
+                  for need in ([needs] if isinstance(needs, str) else needs)]
+    bad = []
+    for key, label, holder in holders:
+        if "if" in holder and str(holder["if"]) != allowed.get(key):
+            bad.append(f"{name}: {label} carries `if: {holder['if']!r}`, which ALLOWED_CONDITIONS "
+                       f"does not list, so a required check may never run. If the condition is "
+                       f"meant, list it there exactly as written")
+        if holder.get("continue-on-error", False) is not False:
+            bad.append(f"{name}: {label} sets continue-on-error, so a required check could fail "
+                       f"or be skipped without failing the run")
+    return bad
+
+
+def unbounded_refreshes(name, doc):
+    """Complaints for each step refreshing the apt index with nothing to bound it.
+
+    Both bounds, because each covers what the other cannot: `timeout` on the command
+    lets a retry follow a stalled attempt, and `timeout-minutes` on the step stops a
+    stall anywhere in it from spending the job's whole budget.
+    """
+    bad = []
+    for job, i, step in steps_of(doc):
+        # Quoted text is a message about the refresh, not a refresh.
+        lines = [line for line in (re.sub(r"\"[^\"]*\"|'[^']*'", "", raw)
+                                   for raw in str(step.get("run", "")).splitlines())
+                 if "apt-get update" in line]
+        if not lines:
+            continue
+        if "timeout-minutes" not in step or not all(BOUNDED_REFRESH.search(line) for line in lines):
+            bad.append(f"{name}: job {job}, step {i} ({step.get('name')!r}) runs apt-get update "
+                       f"without both `timeout <seconds>` on the command and `timeout-minutes` on "
+                       f"the step, so a stalled mirror can hold it until the job's budget is gone")
+    return bad
 
 
 def without_step(doc, name):
@@ -228,9 +445,9 @@ def publish_builds_fresh(docs):
     bad = []
     steps = steps_of(docs.get("codeoss-build.yml") or {})
     cache = next((step for _, _, step in steps if step.get("id") == "cache"), {})
-    if "inputs.fresh" not in str(cache.get("if", "")):
-        bad.append("codeoss-build.yml: the step with id `cache` is not skipped when "
-                   "`inputs.fresh` is set, so a fresh build could still restore a cached tarball")
+    if not FRESH_SKIP.fullmatch(str(cache.get("if", ""))):
+        bad.append("codeoss-build.yml: the step with id `cache` does not carry exactly "
+                   "`if: ${{ !inputs.fresh }}`, so a fresh build could still restore a cached tarball")
     jobs = (docs.get("build-vscode-oss.yml") or {}).get("jobs") or {}
     if ((jobs.get("build") or {}).get("with") or {}).get("fresh") is not True:
         bad.append("build-vscode-oss.yml: job build does not pass `fresh: true`, so a publish "
@@ -330,8 +547,7 @@ def ungated_writers(path, doc):
         # is the shape of edit this rule exists for. It was a substring test
         # for `github.event_name`, which `!= 'schedule'` and `== 'push' || true`
         # both satisfy while admitting a dispatched run.
-        if (not ALLOWLIST_GATE.search(gate) or "workflow_dispatch" in gate
-                or top_level_or(gate)):
+        if "workflow_dispatch" in gate or not required_event_gate(gate):
             bad.append(
                 f"{path.name}: job {job_name} can write to this repository "
                 f"(contents: write), and the workflow can be started by hand "
@@ -376,11 +592,25 @@ def self_test() -> int:
         "github.event_name != 'schedule' && startsWith(github.ref, 'refs/tags/v')",
         "github.event_name == 'push' || true",
         "github.event_name == 'push' || github.event_name != 'schedule'",
+        "(github.event_name == 'push' || true)",
+        "((github.event_name == 'push' || true)) && success()",
+        "!(github.event_name == 'push') && success()",
+        "contains('github.event_name == ''push''', 'push')",
+        "fromJSON('[true]')[true && github.event_name == 'push' && true]",
+        "github.event_name == 'push' && success())",
+        "${{ github.event_name == 'push' }} && startsWith(github.ref, 'refs/tags/v')",
+        "startsWith(github.ref, 'refs/tags/v') && ${{ github.event_name == 'push' }}",
+        "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}\n",
+        "${{ github.event_name == 'push' }} ${{ success() }}",
     )
     admitted = (
         "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
         "github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') "
         "|| startsWith(github.ref, 'refs/tags/server-'))",
+        "(github.event_name == 'push') && (success() || failure())",
+        "((github.event_name == 'push') && success())",
+        "${{ (github.event_name == 'push') && (success() || failure()) }}",
+        "github.event_name == 'push' && contains('a)b', ')')",
     )
     for gate in refused:
         bad, _ = ungated_writers(pathlib.Path("self-test.yml"), workflow(gate))
@@ -412,27 +642,114 @@ def self_test() -> int:
             cut += 1
     print(f"  ok     self-test: deleting any of {cut} required steps is refused")
 
-    def drop_cache_condition(doc):
-        for _, _, step in steps_of(doc):
-            if step.get("id") == "cache":
-                step.pop("if", None)
+    # Still there, and kept from running or from failing the run.
+    def step_named(doc, wanted):
+        return next(step for _, _, step in steps_of(doc) if step.get("name") == wanted)
+
+    for name, wanted in REQUIRED_STEPS.items():
+        if conditioned_steps(name, docs[name], wanted):
+            print(f"  FAIL   self-test: the conditions in {name} were refused as they stand")
+            return 1
+
+    def with_gate(holder, needs, gates):
+        """`holder` comes to need `needs`; `gates` maps each added job id to its own keys."""
+        def edit(doc):
+            doc["jobs"].update({job: {"runs-on": "ubuntu-latest", "steps": [{"run": "true"}], **keys}
+                                for job, keys in gates.items()})
+            doc["jobs"][holder]["needs"] = needs
+        return edit
+
+    tag_check = "Check the tag matches the app version"
+    skipped = (
+        ("a step under `if: ${{ false }}`", "build.yml",
+         lambda doc: step_named(doc, "Run unit tests").update({"if": "${{ false }}"})),
+        ("a step under an event the workflow never sees", "build.yml",
+         lambda doc: step_named(doc, "Run unit tests").update({"if": "github.event_name == 'schedule'"})),
+        ("a lint step under `if: ${{ false }}`", "lint.yml",
+         lambda doc: step_named(doc, "Check the bundled JavaScript runtime").update({"if": "${{ false }}"})),
+        ("the lint job under `if: ${{ false }}`", "lint.yml",
+         lambda doc: doc["jobs"]["lint"].update({"if": "${{ false }}"})),
+        ("a step that may fail", "codeoss-build.yml",
+         lambda doc: step_named(doc, "Verify the server tarball").update({"continue-on-error": True})),
+        ("a job under `if: ${{ false }}`", "build.yml",
+         lambda doc: doc["jobs"]["test"].update({"if": "${{ false }}"})),
+        ("a call of a workflow holding one under `if: ${{ false }}`", "build.yml",
+         lambda doc: doc["jobs"]["codeoss"].update({"if": "${{ false }}"})),
+        ("a job that may fail", "release.yml",
+         lambda doc: doc["jobs"]["build-release"].update({"continue-on-error": True})),
+        ("a listed condition loosened", "release.yml",
+         lambda doc: step_named(doc, tag_check).update({"if": "github.event_name == 'push' || true"})),
+        ("a listed condition on another step", "release.yml",
+         lambda doc: step_named(doc, "Verify assets").update({"if": "github.event_name == 'push'"})),
+        ("a job a required job needs, under `if: ${{ false }}`", "build.yml",
+         with_gate("test", ["codeoss", "gate"], {"gate": {"if": "${{ false }}"}})),
+        ("a job needed through another, under an event the workflow never sees", "release.yml",
+         with_gate("build-release", "gate",
+                   {"gate": {"needs": "gate2"}, "gate2": {"if": "github.event_name == 'schedule'"}})),
+        ("a needed job that may fail", "build-vscode-oss.yml",
+         with_gate("publish", ["build", "gate"], {"gate": {"continue-on-error": True}})),
+    )
+    for label, name, edit in skipped:
+        edited = copy.deepcopy(docs[name])
+        edit(edited)
+        if not conditioned_steps(name, edited, REQUIRED_STEPS[name]):
+            print(f"  FAIL   self-test: {label} was admitted for a required check")
+            return 1
+    print(f"  ok     self-test: {len(skipped)} ways to keep a required step from running or "
+          f"failing are refused, the listed conditions admitted")
+
+    def cache_condition(value):
+        def edit(doc):
+            for _, _, step in steps_of(doc):
+                if step.get("id") == "cache":
+                    step.pop("if", None)
+                    if value is not None:
+                        step["if"] = value
+        return edit
 
     if publish_builds_fresh(docs):
         print("  FAIL   self-test: the publish workflows were refused as they stand")
         return 1
-    for label, name, edit in (
+    fresh_cases = (
         ("a call without fresh", "build-vscode-oss.yml",
          lambda doc: doc["jobs"]["build"]["with"].pop("fresh")),
         ("fresh: false", "build-vscode-oss.yml",
          lambda doc: doc["jobs"]["build"]["with"].update(fresh=False)),
-        ("a cache step that ignores it", "codeoss-build.yml", drop_cache_condition),
-    ):
+        ("a cache step that ignores it", "codeoss-build.yml", cache_condition(None)),
+        ("a cache step read only when fresh", "codeoss-build.yml", cache_condition("${{ inputs.fresh }}")),
+        ("a cache step always read", "codeoss-build.yml", cache_condition("${{ !inputs.fresh || true }}")),
+        ("a cache condition with text after it", "codeoss-build.yml",
+         cache_condition("${{ !inputs.fresh }} && true")),
+    )
+    for label, name, edit in fresh_cases:
         edited = copy.deepcopy(docs)
         edit(edited[name])
         if not publish_builds_fresh(edited):
             print(f"  FAIL   self-test: {label} was admitted as a publish that builds fresh")
             return 1
-    print("  ok     self-test: a publish that could read the cache is refused three ways")
+    for spelling in ("${{!inputs.fresh}}", "${{  ! inputs.fresh  }}"):
+        edited = copy.deepcopy(docs)
+        cache_condition(spelling)(edited["codeoss-build.yml"])
+        if publish_builds_fresh(edited):
+            print(f"  FAIL   self-test: the cache condition {spelling!r} was refused")
+            return 1
+    print(f"  ok     self-test: a publish that could read the cache is refused {len(fresh_cases)} ways")
+
+    refreshing = sorted(name for name, doc in docs.items() if any(
+        "apt-get update" in str(step.get("run", "")) for _, _, step in steps_of(doc)))
+    if not refreshing or any(unbounded_refreshes(name, docs[name]) for name in refreshing):
+        print("  FAIL   self-test: the bounded apt refreshes were refused as they stand, or none was found")
+        return 1
+    for name in refreshing:
+        for label, edit in (("its step budget", lambda step: step.pop("timeout-minutes")),
+                            ("its command timeout", lambda step: step.update(
+                                run=re.sub(r"timeout\s+\d+\s+", "", step["run"])))):
+            edited = copy.deepcopy(docs[name])
+            edit(next(step for _, _, step in steps_of(edited) if "apt-get update" in str(step.get("run", ""))))
+            if not unbounded_refreshes(name, edited):
+                print(f"  FAIL   self-test: an apt refresh in {name} without {label} was admitted")
+                return 1
+    print(f"  ok     self-test: an apt refresh without either bound is refused in {', '.join(refreshing)}")
     return 0
 
 
@@ -457,6 +774,8 @@ def main() -> int:
                 f"nothing else fails without it. If it was renamed, rename it in "
                 f"REQUIRED_STEPS in this script; if it was removed on purpose, remove it there"
             )
+        failures.extend(conditioned_steps(path.name, doc, REQUIRED_STEPS.get(path.name, ())))
+        failures.extend(unbounded_refreshes(path.name, doc))
         for job_name, job in (doc.get("jobs") or {}).items():
             if "uses" not in job:
                 continue
@@ -520,10 +839,16 @@ def main() -> int:
     print(f"  ok     {gated_writers} write-scoped job(s) in a workflow that can "
           f"also be started by hand, each gated on github.event_name")
     print(f"  ok     all {sum(map(len, REQUIRED_STEPS.values()))} required steps are in "
-          f"{', '.join(REQUIRED_STEPS)}")
+          f"{', '.join(REQUIRED_STEPS)}, under no condition ALLOWED_CONDITIONS does not list")
     print("  ok     build-vscode-oss.yml asks for a fresh build and codeoss-build.yml skips its cache for it")
+    print("  ok     every apt-get update is bounded on the command and on its step")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(self_test() if sys.argv[1:] == ["--self-test"] else main())
+    # Anything but no argument or exactly --self-test is refused: a mistyped flag that
+    # fell through to main() skipped the self-test and still exited 0.
+    if sys.argv[1:] not in ([], ["--self-test"]):
+        print("usage: check-workflow-steps.py [--self-test]", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(self_test() if sys.argv[1:] else main())

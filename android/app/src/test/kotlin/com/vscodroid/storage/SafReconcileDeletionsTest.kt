@@ -18,6 +18,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeFalse
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -27,6 +28,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -109,6 +111,7 @@ class SafReconcileDeletionsTest {
     @AfterEach
     fun tearDown() {
         record.delete()
+        File(record.path.removeSuffix(SafSyncEngine.SYNCED_RECORD_SUFFIX) + SafSyncEngine.SORTED_RECORD_SUFFIX).delete()
         unmockkAll()
     }
 
@@ -199,8 +202,8 @@ class SafReconcileDeletionsTest {
         return cursor
     }
 
-    private fun sync() = runBlocking {
-        SafSyncEngine(context).initialSync(mockk<Uri>(relaxed = true), mirror) { _, _ -> }
+    private fun sync(prepare: (SafSyncEngine) -> Unit = {}) = runBlocking {
+        SafSyncEngine(context).also(prepare).initialSync(mockk<Uri>(relaxed = true), mirror) { _, _ -> }
     }
 
     private fun mirrored(name: String) = File(mirror, name)
@@ -230,6 +233,58 @@ class SafReconcileDeletionsTest {
         assertTrue(mirror.listFiles()!!.filter { it.isFile }.any { it.readText() == "UNSYNCED EDIT" })
     }
 
+    /**
+     * The name was free when the engine looked and taken when it moved: another program made a
+     * file there in between, and the move replaced it. The move now refuses a taken name in the
+     * same step, and the edit goes under the next one.
+     */
+    @Test
+    fun `a file made at the preservation name while the edit is set aside is not replaced`() {
+        val local = unsyncedConflict()
+        val first = mirrored("notes.txt.local-${local.lastModified()}")
+        val asked = mutableListOf<String>()
+
+        sync { engine ->
+            engine.exclusiveMove = { directory, _, from, to ->
+                asked += to
+                if (asked.size == 1) {
+                    File(directory, to).writeText("MADE IN BETWEEN")
+                    ExclusiveMove.Outcome.TAKEN
+                } else {
+                    Files.move(File(directory, from).toPath(), File(directory, to).toPath())
+                    ExclusiveMove.Outcome.MOVED
+                }
+            }
+        }
+
+        assertEquals("MADE IN BETWEEN", first.readText(), "the file made in between was replaced")
+        assertEquals("NEW DEVICE EDIT", local.readText())
+        assertEquals(listOf(first.name, "notes.txt.local-${DEVICE_TIME + 1_001}"), asked)
+        assertEquals("UNSYNCED EDIT", mirrored(asked.last()).readText())
+    }
+
+    /**
+     * A helper ended before it said how it ended may have made the move. Taken as not having, the
+     * edit was looked for under its old name, which it had left, and was announced nowhere.
+     */
+    @Test
+    fun `an edit a helper moved without saying so is taken as moved`() {
+        val local = unsyncedConflict()
+        val asked = mutableListOf<String>()
+
+        sync { engine ->
+            engine.exclusiveMove = { directory, _, from, to ->
+                asked += to
+                Files.move(File(directory, from).toPath(), File(directory, to).toPath())
+                ExclusiveMove.Outcome.UNKNOWN
+            }
+        }
+
+        assertEquals(listOf("notes.txt.local-${DEVICE_TIME + 1_000}"), asked)
+        assertEquals("UNSYNCED EDIT", mirrored(asked.single()).readText())
+        assertEquals("NEW DEVICE EDIT", local.readText())
+    }
+
     @Test
     fun `a conflict keeps the local edit when a directory occupies the preservation name`() {
         val local = unsyncedConflict()
@@ -244,17 +299,47 @@ class SafReconcileDeletionsTest {
 
     @Test
     fun `a failed conflict preservation leaves the local edit intact`() {
+        val local = unsyncedConflict()
+        // The move that sets the edit aside is refused, here by a mirror directory nothing may
+        // write. A name too long for the suffix used to stand in for this, and is set aside now.
+        val permissions = Files.getPosixFilePermissions(mirror.toPath())
+        try {
+            Files.setPosixFilePermissions(mirror.toPath(), PosixFilePermissions.fromString("r-xr-xr-x"))
+            assumeFalse(mirror.canWrite(), "this process can bypass the directory permission fixture")
+
+            sync()
+
+            assertEquals("UNSYNCED EDIT", local.readText())
+            assertFalse(recordedPaths().contains(local.name))
+
+            deviceFolderHolding(local.name to "NEW DEVICE EDIT", modified = DEVICE_TIME + 2_000)
+            sync()
+
+            assertEquals("UNSYNCED EDIT", local.readText(), "retrying must not discard the unpreserved edit")
+        } finally {
+            Files.setPosixFilePermissions(mirror.toPath(), permissions)
+        }
+    }
+
+    /**
+     * A name too long to take `.local-<time>` within the 255 bytes of a name is cut to fit, so
+     * the edit is still set aside and the device's copy comes in. The whole name failed the
+     * rename, and the device's copy of such a file was refused at every open.
+     */
+    @Test
+    fun `a conflict over a long name sets the local edit aside under its name cut to fit`() {
         val local = unsyncedConflict("n".repeat(240) + ".txt")
 
         sync()
 
-        assertEquals("UNSYNCED EDIT", local.readText())
-        assertFalse(recordedPaths().contains(local.name))
-
-        deviceFolderHolding(local.name to "NEW DEVICE EDIT", modified = DEVICE_TIME + 2_000)
-        sync()
-
-        assertEquals("UNSYNCED EDIT", local.readText(), "retrying must not discard the unpreserved edit")
+        assertEquals("NEW DEVICE EDIT", local.readText(), "the device's copy did not come in")
+        val aside = mirror.listFiles()!!.single { it.isFile && it.readText() == "UNSYNCED EDIT" }
+        val stem = aside.name.substringBefore(SafSyncEngine.LOCAL_COPY_SUFFIX)
+        assertTrue(
+            aside.name == stem + SafSyncEngine.LOCAL_COPY_SUFFIX + (DEVICE_TIME + 1_000) &&
+                local.name.startsWith(stem) && aside.name.toByteArray(Charsets.UTF_8).size <= 255,
+            "the edit was not kept under its name cut to fit, then the suffix: ${aside.name}",
+        )
     }
 
     @Test
@@ -281,13 +366,19 @@ class SafReconcileDeletionsTest {
 
         assertTrue(mirrored("stranger.txt").isFile, "an unrecorded file is not a candidate")
         // The half with teeth. Survival on its own proves little here -- an empty record
-        // keeps everything however the candidates were chosen. This says where the record
-        // comes from: what the device answered with, filtered to what the sync can vouch
-        // for. Build it from the mirror's own listing instead and a file the app never
-        // wrote becomes a candidate the moment anything else changes.
-        assertEquals(
-            listOf("a.txt"), recordedPaths(),
-            "the record must be built from the enumeration, not from what the mirror holds"
+        // keeps everything however the candidates were chosen. This says where the record's
+        // proof comes from: what the device answered with, filtered to what the sync can
+        // vouch for. Build it from the mirror's own listing instead and a file the app never
+        // wrote becomes a candidate the moment anything else changes. The stranger is named,
+        // since a record written with no row for it would have the next open send it to the
+        // device as a save, but only without a digest, which proves nothing and removes nothing.
+        val digests = record.readLines().drop(1).associate {
+            it.substringBefore('\t') to SafSyncEngine.splitRecordLine(it).second
+        }
+        assertEquals(setOf("a.txt", "stranger.txt"), digests.keys)
+        assertTrue(
+            digests["a.txt"] != null && digests["stranger.txt"] == null,
+            "the record must vouch only for what the enumeration returned, not for what the mirror holds"
         )
     }
 
@@ -587,28 +678,45 @@ class SafReconcileDeletionsTest {
         record.writeText("a.txt\nb.txt")
 
         deviceFolderHolding("a.txt" to "kept")
-        sync()
+        val told = mutableListOf<Pair<Int, String>>()
+        sync { it.onFilesKeptInApp = { _, count, first -> told += count to first } }
 
         assertTrue(
             mirrored("b.txt").isFile,
             "an unverifiable record line must never be acted on"
         )
+        // It stays inside the app, neither sent nor removed, and this is the one open that says so: the
+        // rows just written are what make the next open quiet.
+        assertEquals(listOf(1 to "b.txt"), told, "a file kept unsent was not told of by name")
+        val toldAgain = mutableListOf<Pair<Int, String>>()
+        sync { it.onFilesKeptInApp = { _, count, first -> toldAgain += count to first } }
+        assertEquals(emptyList<Pair<Int, String>>(), toldAgain, "the next open told of the same file again")
+        // b.txt is named too, without a digest: nothing proves it is the device's old copy, and
+        // with no row the next open would read it as a save the device never got and put a
+        // document the device deleted back there.
         assertEquals(
-            listOf("a.txt"), recordedPaths(),
+            listOf("a.txt", "b.txt"), recordedPaths(),
             "the pass should still leave a record this build can use"
         )
+        val unproven = record.readLines().single { it.startsWith("b.txt\t") }
+        assertEquals(null, SafSyncEngine.splitRecordLine(unproven).second, "a copy nothing proved was recorded as proved")
     }
 
     @Test
-    fun `a file that grew past the limit keeps its mirror copy when the device drops it`() {
+    fun `a file that grew past the limit keeps an edited mirror copy when the device drops it`() {
         // The mutation the test above cannot reach: move `recordIdentity` into the
         // oversize branch. On a first sync nothing is at that path, so its `isFile` guard
         // hides the mutation. Here the file was under the limit at sync 1 -- so a real
         // copy exists -- and is over it at sync 2, which is when the branch would vouch
         // for a file it did not fetch. Sync 3 then deletes it.
+        //
+        // The copy is edited in between. A copy still exactly what sync 1 recorded keeps
+        // its row through the skip and follows the device's deletion, which
+        // SafHeldSaveFirstOpenTest pins; an edited one has nothing to vouch for it.
         deviceFolderHolding("a.txt" to "kept", "report.pdf" to "small enough for now")
         sync()
         assertTrue(mirrored("report.pdf").isFile, "the first sync has to bring it down")
+        mirrored("report.pdf").writeText("small enough for now, with my changes")
 
         deviceFolderHolding(
             "a.txt" to "kept",
@@ -624,8 +732,8 @@ class SafReconcileDeletionsTest {
         deviceFolderHolding("a.txt" to "kept")
         sync()
 
-        assertTrue(
-            mirrored("report.pdf").isFile,
+        assertEquals(
+            "small enough for now, with my changes", mirrored("report.pdf").readText(),
             "the mirror copy was deleted on the word of a sync that never read the file"
         )
     }
@@ -785,15 +893,31 @@ class SafReconcileDeletionsTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["redirect", "edit", "replacement"])
+    @ValueSource(strings = [
+        "redirect", "edit", "replacement",
+        "unseen edit", "unseen edit beside an earlier copy", "unseen edit of a long name",
+        "unseen edit of a long name in another script", "unseen edit of a long name of emoji",
+    ])
     fun `reconciliation retains a file changed during deletion verification`(shape: String) {
         val directory = mirrored("nested").apply { assertTrue(mkdirs()) }
-        val local = File(directory, "notes.txt").apply { writeText("previously copied") }
+        // The long names leave no room for the suffix of a kept copy within 255 bytes, the limit
+        // of a name where Android keeps app data. Each script spends a different number of bytes
+        // per character, and an emoji is two UTF-16 units that a cut must not split.
+        val name = when (shape) {
+            "unseen edit of a long name" -> "n".repeat(240) + ".txt"
+            "unseen edit of a long name in another script" -> "日本語".repeat(27) + ".txt"
+            "unseen edit of a long name of emoji" -> "😀".repeat(62) + ".txt"
+            else -> "notes.txt"
+        }
+        val local = File(directory, name).apply { writeText("previously copied") }
         val modified = local.lastModified()
+        val stamp = Files.getLastModifiedTime(local.toPath())
         val original = local.readBytes()
         val edited = ByteArray(original.size) { 'z'.code.toByte() }
+        val earlier = File(directory, "$name${SafSyncEngine.LOCAL_COPY_SUFFIX}$modified")
+        if (shape == "unseen edit beside an earlier copy") earlier.writeText("EARLIER COPY")
         writeRecord(SafSyncEngine.recordLine(
-            "nested/notes.txt\t$modified\t${original.size}",
+            "nested/$name\t$modified\t${original.size}",
             MessageDigest.getInstance("SHA-256").digest(original),
         ))
         val moved = File(filesDir, "outside-mirror")
@@ -820,7 +944,10 @@ class SafReconcileDeletionsTest {
                             }
                             else -> {
                                 local.writeBytes(edited)
-                                assertTrue(local.setLastModified(modified))
+                                // With the stamp whole, nothing before the move can tell the edit
+                                // from the copy, as for a write that lands just ahead of the move.
+                                if (shape.startsWith("unseen")) Files.setLastModifiedTime(local.toPath(), stamp)
+                                else assertTrue(local.setLastModified(modified))
                             }
                         }
                     }
@@ -830,11 +957,16 @@ class SafReconcileDeletionsTest {
         }
         val reconcile = SafSyncEngine::class.java.getDeclaredMethod(
             "reconcileDeletions", File::class.java, List::class.java,
-            Boolean::class.javaPrimitiveType, List::class.java,
+            Boolean::class.javaPrimitiveType, List::class.java, List::class.java,
+            Boolean::class.javaPrimitiveType, Function0::class.java, Function1::class.java,
         ).apply { isAccessible = true }
 
-        reconcile.invoke(SafSyncEngine(context), mirror,
-            listOf(DocumentInfo(uriFor("keep"), "keep", "keep.txt", false, 1, DEVICE_TIME)), true, emptyList<String>())
+        val engine = SafSyncEngine(context)
+        val announced = mutableListOf<File>()
+        engine.onLocalCopiesPreserved = { announced += it }
+        reconcile.invoke(engine, mirror,
+            listOf(DocumentInfo(uriFor("keep"), "keep", "keep.txt", false, 1, DEVICE_TIME)), true, emptyList<String>(),
+            emptyList<String>(), false, {}, { _: List<String> -> })
 
         assertTrue(changed.get(), "the deletion never verified the recorded copy")
         if (shape == "redirect") {
@@ -844,6 +976,33 @@ class SafReconcileDeletionsTest {
             assertTrue(mirror.walkTopDown().filter { it.isFile }.any { edited.contentEquals(it.readBytes()) },
                 "deletion removed bytes changed while it verified the original copy")
             if (shape == "replacement") assertTrue(edited.contentEquals(local.readBytes()))
+        }
+        // An edit the checks before the move could not see leaves the name with the copy. It is
+        // the person's work under a name they did not give it, so it is named as every kept edit
+        // is and said.
+        if (shape.startsWith("unseen")) {
+            val kept = announced.singleOrNull()
+            assertTrue(
+                kept != null && kept.parentFile == directory && edited.contentEquals(kept.readBytes()),
+                "nothing said where the edit was kept: $announced among ${directory.list()?.toList()}",
+            )
+            when (shape) {
+                "unseen edit" -> assertEquals(earlier.name, kept!!.name, "the kept edit does not carry the name of its file")
+                "unseen edit beside an earlier copy" -> {
+                    assertEquals("$name${SafSyncEngine.LOCAL_COPY_SUFFIX}${modified + 1}", kept!!.name)
+                    assertEquals("EARLIER COPY", earlier.readText(), "an earlier kept copy was replaced")
+                }
+                else -> if (shape.contains("long name")) {
+                    val suffix = "${SafSyncEngine.LOCAL_COPY_SUFFIX}$modified"
+                    val stem = kept!!.name.removeSuffix(suffix)
+                    assertTrue(
+                        kept.name.endsWith(suffix) && stem.isNotEmpty() && name.startsWith(stem) &&
+                            kept.name.toByteArray(Charsets.UTF_8).size <= 255,
+                        "the kept edit of a long name is not its name cut to fit, then the suffix: ${kept.name}",
+                    )
+                }
+            }
+            assertEquals(emptyList<String>(), recordedPaths(), "a row for the edit or its old name lets a later open remove it")
         }
     }
 

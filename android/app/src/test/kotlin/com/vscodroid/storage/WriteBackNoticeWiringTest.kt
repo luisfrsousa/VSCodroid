@@ -1,12 +1,20 @@
 package com.vscodroid.storage
 
 import android.content.Context
+import android.content.res.Resources
+import com.vscodroid.R
+import com.vscodroid.filesKeptInAppNotice
+import com.vscodroid.uploadIncompleteNotice
+import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.w3c.dom.Element
 import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
 
 /**
  * A write-back that gives up has to reach a screen, and nothing in the sync engine has
@@ -21,7 +29,13 @@ import java.io.File
 class WriteBackNoticeWiringTest {
 
     private val activity = File("../../android/app/src/main/kotlin/com/vscodroid/MainActivity.kt")
-    private val manager = File("src/main/kotlin/com/vscodroid/storage/SafStorageManager.kt")
+    private val activityHelpers = File("../../android/app/src/main/kotlin/com/vscodroid/MainActivityHelpers.kt")
+
+    private fun activitySource(): String {
+        assertTrue(activity.isFile, "MainActivity.kt is not where this test expects it")
+        assertTrue(activityHelpers.isFile, "MainActivityHelpers.kt is not where this test expects it")
+        return activity.readText() + "\n" + activityHelpers.readText()
+    }
 
     /**
      * A manager per case, so no case inherits a throttle another case has already moved.
@@ -48,8 +62,7 @@ class WriteBackNoticeWiringTest {
      */
     @Test
     fun `MainActivity asks to be told when a write-back gives up`() {
-        assertTrue(activity.isFile, "MainActivity.kt is not where this test expects it")
-        val source = activity.readText()
+        val source = activitySource()
 
         // Anchored at the start of a line, and for the second pattern the character
         // class is the anchor: nothing between the indent and the string name may be a
@@ -84,8 +97,7 @@ class WriteBackNoticeWiringTest {
      */
     @Test
     fun `MainActivity asks to be told when a folder did not arrive whole`() {
-        assertTrue(activity.isFile, "MainActivity.kt is not where this test expects it")
-        val source = activity.readText()
+        val source = activitySource()
 
         assertTrue(
             Regex("""(?m)^\s*safManager\.onUploadIncomplete\s*\{""").containsMatchIn(source),
@@ -104,6 +116,33 @@ class WriteBackNoticeWiringTest {
     }
 
     /**
+     * The files an open keeps inside the app because it cannot tell them from documents deleted on the device. Told
+     * of in the sentence for files the device did not get, they read as a failure to send, and saving one again,
+     * which is what sends it, was not said; told of in a sentence that says to save again, a folder the device
+     * refused, which no save sends, read the same. So it has its own wording, which names a file: one for a single
+     * file and a plural for more.
+     *
+     * Same ceiling and same anchoring as the cases above.
+     */
+    @Test
+    fun `MainActivity names a file an open keeps inside the app`() {
+        val source = activitySource()
+
+        assertTrue(
+            Regex("""(?m)^\s*safManager\.onFilesKeptInApp\s*\{""").containsMatchIn(source),
+            "nothing wires the notice for files kept inside the app, so they are told of as files the device refused",
+        )
+        assertTrue(
+            Regex("""(?m)^\s*[^/\n]*saf_file_kept_in_app\b""").containsMatchIn(source),
+            "a single kept file is not named in its own wording",
+        )
+        assertTrue(
+            Regex("""(?m)^\s*[^/\n]*saf_files_kept_in_app\b""").containsMatchIn(source),
+            "more than one kept file has no wording of its own",
+        )
+    }
+
+    /**
      * The inbound direction, which is the one where the wording matters most and the
      * one a shared seam would have got wrong: these documents are on the device and did
      * not reach the editor, so "the only copy is inside VSCodroid" is the opposite of
@@ -116,8 +155,7 @@ class WriteBackNoticeWiringTest {
      */
     @Test
     fun `MainActivity asks to be told when documents did not reach the editor`() {
-        assertTrue(activity.isFile, "MainActivity.kt is not where this test expects it")
-        val source = activity.readText()
+        val source = activitySource()
 
         assertTrue(
             Regex("""(?m)^\s*safManager\.onDocumentsNotCopied\s*\{""").containsMatchIn(source),
@@ -144,8 +182,7 @@ class WriteBackNoticeWiringTest {
      */
     @Test
     fun `MainActivity asks to be told when a delete was declined to save the device copy`() {
-        assertTrue(activity.isFile, "MainActivity.kt is not where this test expects it")
-        val source = activity.readText()
+        val source = activitySource()
 
         assertTrue(
             Regex("""(?m)^\s*safManager\.onKeptOnDevice\s*\{""").containsMatchIn(source),
@@ -174,6 +211,134 @@ class WriteBackNoticeWiringTest {
             "a directory kept for such a file is announced as holding files the editor " +
                 "never had",
         )
+    }
+
+    /**
+     * A delete that gave up waiting for another write to the same storage has a sentence of its
+     * own. Unwired, it is silent and the file comes back at the next open with nothing said; worded
+     * as a refusal, it sends the person to delete in their file manager a file that nothing refused.
+     *
+     * Same ceiling and same anchoring as the cases above.
+     */
+    @Test
+    fun `MainActivity asks to be told when a delete waited out another write`() {
+        val source = activitySource()
+
+        assertTrue(
+            Regex("""(?m)^\s*safManager\.onDeleteBusy\s*\{""").containsMatchIn(source),
+            "nothing wires the notice for a delete that waited out another write, so the " +
+                "file comes back at the next open with nothing said",
+        )
+        assertTrue(
+            Regex("""(?m)^\s*[^/\n]*saf_delete_busy\b""").containsMatchIn(source),
+            "the notice does not name the string that says the storage was busy",
+        )
+    }
+
+    /**
+     * The replay of what a program changed while a folder opened can fail partway, and what it had not sent then
+     * stays inside the app with nothing on screen to say so. Same ceiling and same anchoring as the cases above.
+     */
+    @Test
+    fun `MainActivity asks to be told when the changes made while a folder opened were not all sent`() {
+        val source = activitySource()
+
+        assertTrue(
+            Regex("""(?m)^\s*safManager\.onOpenChangesUnsent\s*\{""").containsMatchIn(source),
+            "nothing wires the notice for a replay that failed, so what it did not send is never mentioned",
+        )
+        assertTrue(
+            Regex("""(?m)^\s*[^/\n]*saf_open_changes_unsent\b""").containsMatchIn(source),
+            "the notice does not name the string that says the changes made while the folder opened did not all go",
+        )
+        assertTrue(
+            Regex("""(?m)^\s*[^/\n]*saf_switch_changes_unsent\b""").containsMatchIn(source),
+            "the notice does not name the string for the folder whose watcher a failed switch put back, which " +
+                "never opened then",
+        )
+    }
+
+    /**
+     * A save caught as an open put the device's newer copy in place, which could not be kept whole. Unwired, the person
+     * is told at most that a copy was kept, or nothing where none could be made, and the editor shows the device's
+     * version as if the save had never been. Same ceiling and same anchoring as the cases above.
+     */
+    @Test
+    fun `MainActivity asks to be told when a save caught as a folder opened could not be kept whole`() {
+        val source = activitySource()
+
+        assertTrue(
+            Regex("""(?m)^\s*safManager\.onHeldSaveIncomplete\s*\{""").containsMatchIn(source),
+            "nothing wires the notice for a save that could not be kept whole, so the editor shows the device's version and says nothing",
+        )
+        assertTrue(
+            Regex("""(?m)^\s*[^/\n]*saf_held_save_incomplete\b""").containsMatchIn(source),
+            "the notice does not name the string that says the save was not kept whole",
+        )
+    }
+
+    /** The base strings, read from the file AAPT2 compiles, so a sentence is formatted as it ships. */
+    private val strings by lazy {
+        DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(File("src/main/res/values/strings.xml"))
+    }
+
+    /** The text of the string [name], or of its plural item for [quantity]. */
+    private fun template(name: String, quantity: String? = null): String {
+        val nodes = strings.getElementsByTagName(if (quantity == null) "string" else "plurals")
+        val node = (0 until nodes.length).map { nodes.item(it) as Element }.single { it.getAttribute("name") == name }
+        if (quantity == null) return node.textContent
+        val items = node.getElementsByTagName("item")
+        return (0 until items.length).map { items.item(it) as Element }
+            .single { it.getAttribute("quantity") == quantity }.textContent
+    }
+
+    /** Resources that format these notices from the base strings, as the platform does in English. */
+    private fun englishResources(): Resources = mockk {
+        for ((id, name) in listOf(
+            R.string.saf_file_kept_in_app to "saf_file_kept_in_app",
+            R.string.saf_upload_capped to "saf_upload_capped",
+        )) {
+            every { getString(id, *anyVararg()) } answers { template(name).format(*(args.last() as Array<*>)) }
+        }
+        for ((id, name) in listOf(
+            R.plurals.saf_files_kept_in_app to "saf_files_kept_in_app",
+            R.plurals.saf_upload_incomplete to "saf_upload_incomplete",
+        )) {
+            every { getQuantityString(id, any(), *anyVararg()) } answers {
+                template(name, if (secondArg<Int>() == 1) "one" else "other").format(*(args.last() as Array<*>))
+            }
+        }
+    }
+
+    /**
+     * The sentence a kept file is told in, built as it ships: the folder first, the file named,
+     * and a count only when there is more than one. Arguments handed in another order than the
+     * string's placeholders give a sentence that names the file as the folder, or fail to format.
+     */
+    @Test
+    fun `a file kept inside the app is named in the sentence for its folder`() {
+        val resources = englishResources()
+
+        val one = filesKeptInAppNotice(resources, "Docs", 1, "notes.md")
+        assertTrue(one.startsWith("Docs: ") && "notes.md" in one, one)
+        verify { resources.getString(R.string.saf_file_kept_in_app, "Docs", "notes.md") }
+
+        val three = filesKeptInAppNotice(resources, "Docs", 3, "notes.md")
+        assertTrue(three.startsWith("Docs: ") && "notes.md" in three && "3" in three, three)
+        verify { resources.getQuantityString(R.plurals.saf_files_kept_in_app, 3, 3, "Docs", "notes.md") }
+    }
+
+    @Test
+    fun `a folder that did not arrive whole is named with what it lost`() {
+        val resources = englishResources()
+
+        val lost = uploadIncompleteNotice(resources, "Docs", 4, capped = false)
+        assertTrue(lost.startsWith("Docs: ") && "4" in lost, lost)
+        verify { resources.getQuantityString(R.plurals.saf_upload_incomplete, 4, 4, "Docs") }
+
+        val capped = uploadIncompleteNotice(resources, "Docs", 4, capped = true)
+        assertTrue(capped.startsWith("Docs ") && "4" !in capped, capped)
+        verify { resources.getString(R.string.saf_upload_capped, "Docs") }
     }
 
     /**
@@ -209,52 +374,10 @@ class WriteBackNoticeWiringTest {
     }
 
     /**
-     * That the reading the throttle subtracts from cannot move backwards.
-     *
-     * ⚠️ Source text, because the reading is taken inside the lambda this method installs
-     * on a private [SafSyncEngine], which no JVM test here can make fire. The behaviour
-     * either side of it is covered: the rule by the cases above, and the clock by the one
-     * below.
-     *
-     * The stamp lives in an `AtomicLong` for the life of the manager, and the rule is a
-     * subtraction against it, so a wall clock corrected backwards by more than the
-     * interval (NTP after a drifted RTC, or the user setting the date) makes every
-     * later difference negative and silences the notice until the clock catches up. A
-     * folder whose provider is refusing every save then stops saying so, which is the
-     * failure this notice exists to prevent. `AuthTabWindow` states the same reasoning
-     * one file over and takes `SystemClock.elapsedRealtime()`.
-     *
-     * Negative control, measured: put `System.currentTimeMillis()` back and this goes red.
-     */
-    @Test
-    fun `the write-back throttle reads the monotonic clock`() {
-        assertTrue(manager.isFile, "SafStorageManager.kt is not where this test expects it")
-        val body = manager.readText()
-            .substringAfter("fun onWriteBackFailed(", "")
-            .substringBefore("\n    }")
-        assertTrue(
-            body.contains("claimAnnouncement("),
-            "onWriteBackFailed is not where this test expects it, so the assertions below " +
-                "would be asked of nothing",
-        )
-
-        assertTrue(
-            Regex("""(?m)^\s*if \(claimAnnouncement\(SystemClock\.elapsedRealtime\(\)""")
-                .containsMatchIn(body),
-            "the throttle no longer reads the monotonic clock, so a device clock moved " +
-                "backwards silences every write-back failure notice for the rest of the " +
-                "session",
-        )
-        assertFalse(
-            body.contains("System.currentTimeMillis()"),
-            "the throttle reads wall time, which can move backwards under it",
-        )
-    }
-
-    /**
      * The first notice of a session is given however recently the device booted.
      *
-     * The clock above is milliseconds since boot, not since 1970, so "nothing announced
+     * The throttle's clock is milliseconds since boot, not since 1970 (which clock it
+     * reads is asked of the manager in SafManagerEngineWiringTest), so "nothing announced
      * yet" stopped being a reading further back than any interval and became one that
      * can sit inside it. A device a few seconds up, with a provider already refusing,
      * would have swallowed the one notice that always has to be given.
@@ -350,28 +473,6 @@ class WriteBackNoticeWiringTest {
             safManager.claimAnnouncement(now = now + interval - 1, last = now),
             "a failure inside the interval was announced, so a provider that refuses " +
                 "everything buries the editor under its own error",
-        )
-    }
-
-    /**
-     * That the seam above is the one the notice actually goes through.
-     *
-     * ⚠️ Source text, because the behaviour is out of reach here: the wrapper installs
-     * itself on the manager's own [SafSyncEngine], which is private and exposed by no
-     * accessor, so a JVM test can neither read the installed lambda nor make the engine
-     * call it. Everything else about the claim is behaviour; this one line is not.
-     *
-     * Anchored to the start of a line so commenting the call out cannot satisfy it,
-     * which is how a guard of this shape passes over wiring that is already dead.
-     */
-    @Test
-    fun `the write-back notice decides through the claim rather than beside it`() {
-        assertTrue(manager.isFile, "SafStorageManager.kt is not where this test expects it")
-
-        assertTrue(
-            Regex("""(?m)^\s*if \(claimAnnouncement\(""").containsMatchIn(manager.readText()),
-            "onWriteBackFailed no longer decides through claimAnnouncement, so whatever " +
-                "the four cases above pin is not what the user's screen goes through",
         )
     }
 }

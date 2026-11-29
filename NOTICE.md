@@ -76,18 +76,9 @@ formats this device cannot execute are counted too. A Windows launcher or a .NET
 assembly is redistributed inside the APK on its own terms whether or not
 anything here can run it.
 
-Excluded as first-party: `libglibc-shim.so` and its companion stubs, which carry
-glibc's soname but are built from this repository's own source, and
-`libexec-trampoline.so`, built from `scripts/exec-trampoline.c` here.
+Excluded as first-party: `libglibc-shim.so` and its companion stubs, which carry glibc's soname but are built from this repository's own source, and `libexec-trampoline.so`, `libclaude-launch.so`, `libseccomp-shim.so`, `libmove-noreplace.so` and `libselfexe.so`, built from `scripts/exec-trampoline.c`, `scripts/claude-launch.c`, `scripts/seccomp-shim.c`, `scripts/move-noreplace.c` and `scripts/selfexe-shim.c` here.
 
-Naming a project is not the notice. MIT, the BSD family, ISC, NCSA, the ICU
-licence and Apache-2.0 section 4 all ask for the copyright and permission text to
-be handed over with the binary, so every component below ships its own upstream
-notice beside it, almost all of them under `usr/share/doc/<termux package>`.
-Termux's `libicu` and Alpine's `musl` carry no usable notice of their own, so
-`licenses/LICENSE.ICU` and `licenses/COPYRIGHT.musl` are placed in their stead,
-and ripgrep's travels inside the npm package the server tree brings it in.
-`docs/LEGAL_NOTICES.md` records why for each.
+Naming a project is not the notice. MIT, the BSD family, ISC, NCSA, the Unicode and ICU licences and Apache-2.0 section 4 all ask for the copyright and permission text to be handed over with the binary, so every component below ships its own upstream notice beside it, almost all of them under `usr/share/doc/<termux package>`. Termux's `libicu` and Alpine's `musl` carry no usable notice of their own, so `licenses/LICENSE.ICU` and `licenses/COPYRIGHT.musl` are placed in their stead, and ripgrep's travels inside the npm package the server tree brings it in. `docs/LEGAL_NOTICES.md` records why for each.
 
 The copyleft rows need a licence text as well. GPL-2.0 section 1, GPL-3.0
 section 4, LGPL-2.1 section 1 and LGPL-3.0 section 4 each require a copy of the
@@ -104,7 +95,7 @@ verbatim; `docs/LEGAL_NOTICES.md` records which text covers which component.
 | gdbm | GPL-3.0 | Python, gdbm |
 | Git | GPL-2.0 | bundled tool in its own right |
 | GNU Make | GPL-3.0 | bundled tool in its own right |
-| ICU | ICU | ICU, Node.js |
+| ICU | Unicode-3.0, ICU | ICU, Node.js |
 | Kerberos 5 | MIT | Kerberos 5, OpenSSH |
 | ldns | BSD-3-Clause | OpenSSH |
 | libandroid-glob | BSD-3-Clause | Kerberos 5, tmux |
@@ -113,7 +104,7 @@ verbatim; `docs/LEGAL_NOTICES.md` records which text covers which component.
 | libc++ | NCSA | ICU, Node.js, and the on-demand C/C++ toolchain |
 | libcrypt | BSD-2-Clause | bundled tool in its own right |
 | libcurl | MIT | Git |
-| libedit | BSD-3-Clause | bundled tool in its own right |
+| libedit | BSD-3-Clause | OpenSSH |
 | libevent | BSD-3-Clause | tmux |
 | libffi | MIT | Python, and the on-demand C/C++ toolchain |
 | libiconv | LGPL-2.1, GPL-3.0 | Bash, Git, and the on-demand C/C++ toolchain through libxml2 |
@@ -163,7 +154,7 @@ and the LGPL-3.0 text it requires ships in the base app, which is the only
 licences screen a device installing the Ruby pack has.
 
 LLVM is libLLVM.so and libclang-cpp.so, and the clang driver, lld, the llvm-*
-tools, the compiler-rt builtins archive and the libc++ headers come from the
+tools, clangd, the compiler-rt builtins archive and the libc++ headers come from the
 same source tree. ndk-sysroot is the bionic and kernel headers, the libc++
 headers and the crt objects, and its three `.so` files are one-line linker
 scripts. The kernel's interface headers are GPL-2.0 WITH Linux-syscall-note and
@@ -178,7 +169,8 @@ base app's `usr/share/doc/python/LICENSE`.
 |----------|---------|-----|
 | Ruby | BSD 2-Clause | https://www.ruby-lang.org |
 | OpenJDK | GPL v2 + Classpath | https://openjdk.org |
-| LLVM (clang, lld) | Apache 2.0 with LLVM Exceptions | https://llvm.org |
+| Mozilla CA certificate list (the JDK's trust store) | MPL 2.0 | https://curl.se/docs/caextract.html, licence text https://mozilla.org/MPL/2.0/ |
+| LLVM (clang, lld, clangd) | Apache 2.0 with LLVM Exceptions | https://llvm.org |
 | Codex (OpenAI) | Apache 2.0 | https://github.com/openai/codex |
 
 OpenJDK's own licence and third-party notice files ship inside the Java pack at `usr/lib/jvm/java-25-openjdk/legal`; Ruby's per-gem licence files likewise ship inside the Ruby pack. LLVM's `LICENSE.TXT` ships inside the C/C++ pack at `usr/share/doc/libllvm`. Codex's `LICENSE` and its `NOTICE`, which names the MIT-licensed Ratatui code it includes, ship inside the Codex pack at `usr/share/doc/codex`.
@@ -189,10 +181,12 @@ Prebuilt Android wheels that VSCodroid re-hosts on its own releases, pinned in `
 
 | Software | License | Built by |
 |----------|---------|---------|
-| numpy | BSD 2-Clause, with OpenBLAS and LAPACK | Termux User Repository |
+| numpy | BSD 3-Clause, with parts under 0BSD, MIT, Zlib and CC0 1.0, and OpenBLAS and LAPACK (BSD 3-Clause) | Termux User Repository |
 | pandas | BSD 3-Clause, with vendored components | Termux User Repository |
 | pydantic-core | MIT, with statically linked Rust crates | Termux User Repository |
 | psutil | BSD 3-Clause | Termux, repacked into a wheel |
+| cryptography | Apache 2.0 or BSD 3-Clause, with statically linked Rust crates | Termux, repacked into a wheel |
+| cffi | MIT-0 | VSCodroid, compiled from PyPI's source distribution |
 
 ## Extension Marketplace
 
@@ -223,7 +217,16 @@ Many bundled binaries and shared libraries are compiled by the [Termux](https://
 
 ## Android NDK
 
-The `libc++_shared.so` C++ standard library is distributed under the Apache 2.0 / MIT dual license as part of the [Android NDK](https://developer.android.com/ndk).
+The `libc++_shared.so` in `assets/usr/lib` is not the NDK's: it is Termux's `libc++` package, placed by `scripts/download-termux-tools.sh`, and is listed above under the NCSA licence. The NDK is the toolchain the native addons, shims and helpers this repository builds are compiled with.
+
+## Project Website
+
+The site published from `docs/site` is not part of the app. It serves two typefaces from `docs/site/assets/fonts`, each with its license text beside it:
+
+| Typeface | License | Source |
+|----------|---------|--------|
+| Plus Jakarta Sans | SIL Open Font License 1.1 | https://github.com/tokotype/PlusJakartaSans |
+| JetBrains Mono | SIL Open Font License 1.1 | https://github.com/JetBrains/JetBrainsMono |
 
 ---
 

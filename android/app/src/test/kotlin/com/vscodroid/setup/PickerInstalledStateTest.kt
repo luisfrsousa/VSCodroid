@@ -1,5 +1,6 @@
 package com.vscodroid.setup
 
+import com.vscodroid.SourceScan
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.io.File
@@ -39,47 +40,15 @@ class PickerInstalledStateTest {
      * [PickerAccessibilityWiringTest]: one commented brace widened a body from
      * 1877 characters to 5295.
      */
-    private fun bodyOf(signature: String): String {
-        assertTrue(
-            source.isFile,
-            "${source.path} is not at ${source.absolutePath}; this test would " +
-                "otherwise pass by reading nothing",
-        )
-        val text = source.readText()
-        val start = text.indexOf(signature)
-        assertTrue(start >= 0, "no function matching `$signature` in ${source.name}")
-        var i = text.indexOf('{', start)
-        assertTrue(i >= 0, "no body follows `$signature` in ${source.name}")
-        val open = i
-        var depth = 0
-        while (i < text.length) {
-            when {
-                text.startsWith("//", i) -> while (i < text.length && text[i] != '\n') i++
-                text.startsWith("/*", i) -> {
-                    i += 2
-                    while (i < text.length && !text.startsWith("*/", i)) i++
-                    i += 2
-                }
-                text[i] == '{' -> { depth++; i++ }
-                text[i] == '}' -> {
-                    depth--
-                    if (depth == 0) return text.substring(open, i + 1)
-                    i++
-                }
-                else -> i++
-            }
-        }
-        error("unbalanced braces after `$signature` in ${source.name}")
-    }
+    private fun bodyOf(signature: String): String =
+        SourceScan.body(SourceScan.read(source.path), signature)
 
     /**
      * Comments dropped, so prose about the read cannot satisfy a search for it.
      * The comment beside the call names it at length, which is exactly the shape
      * that passes while the call is gone.
      */
-    private fun code(body: String) = body
-        .replace(Regex("""/\*.*?\*/""", RegexOption.DOT_MATCHES_ALL), " ")
-        .replace(Regex("""//[^\n]*"""), " ")
+    private fun code(body: String) = SourceScan.withoutComments(body)
 
     @Test
     fun `the first-run picker is told what is already installed`() {
@@ -95,9 +64,10 @@ class PickerInstalledStateTest {
         )
         // Anchored to the start of a line: a commented-out call is still a call to
         // a substring search, and commenting one out is how a developer disables
-        // something while debugging.
+        // something while debugging. And with the record as its argument: the
+        // call compiles with an empty list, which tells the cards nothing.
         assertTrue(
-            Regex("""(?m)^\s*adapter\.setInstalled\(""").containsMatchIn(body),
+            Regex("""(?m)^\s*adapter\.setInstalled\(\s*\w+\.getInstalledToolchains\(\)""").containsMatchIn(body),
             "the picker is never told what is already on disk, so every card is drawn " +
                 "as a fresh download and ticking an installed toolchain fetches it again",
         )
@@ -122,7 +92,7 @@ class PickerInstalledStateTest {
         val body = code(bodyOf("override fun onStart("))
 
         assertTrue(
-            Regex("""(?m)^\s*pickerAdapter\?\.setInstalled\(""").containsMatchIn(body),
+            Regex("""(?m)^\s*pickerAdapter\?\.setInstalled\(\s*\w+\.getInstalledToolchains\(\)""").containsMatchIn(body),
             "nothing refreshes the picker's installed set, so the refusal in " +
                 "ToolchainCardState reads a snapshot taken before the user left for the " +
                 "Toolchains screen and installed something",

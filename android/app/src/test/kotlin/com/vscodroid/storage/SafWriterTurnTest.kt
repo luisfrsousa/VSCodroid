@@ -173,6 +173,7 @@ class SafWriterTurnTest {
             release.countDown()
             workers.finish()
             File(mirror.path + SafSyncEngine.SYNCED_RECORD_SUFFIX).delete()
+            File(mirror.path + SafSyncEngine.SORTED_RECORD_SUFFIX).delete()
         } finally {
             unmockkAll()
         }
@@ -270,6 +271,74 @@ class SafWriterTurnTest {
             "one serialized save replaced the other save's receipt",
         )
         assertTrue(engine.holdsOnlyVouchedCopies(mirror), "completed saves left the mirror unvouched")
+    }
+
+    /** The mirror's turn: the lock a write holds while it runs, which a waiting write is queued on. */
+    private fun turnOf(mirror: File): java.util.concurrent.locks.ReentrantLock {
+        val access = (SafSyncEngine::class.java.getDeclaredField("mirrorAccess").apply { isAccessible = true }
+            .get(null) as Map<*, *>)[mirror.absolutePath] ?: error("no turn was made for ${mirror.absolutePath}")
+        return access.javaClass.getDeclaredMethod("getLock").apply { isAccessible = true }
+            .invoke(access) as java.util.concurrent.locks.ReentrantLock
+    }
+
+    /**
+     * Whether [waiter] is still queued on the mirror's turn while somebody holds it. Read as a state, not raced: the
+     * one that gave back its claim after the turn left the turn free, or to the waiter, by the time it reached the
+     * registry, and then this is never true.
+     */
+    private fun waitsOnHeldTurn(mirror: File, waiter: Thread): Boolean {
+        val turn = turnOf(mirror)
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            if (turn.isLocked && turn.hasQueuedThread(waiter)) return true
+            Thread.sleep(5)
+        }
+        return false
+    }
+
+    /**
+     * The write in flight gives its provider claim back before it gives the turn back.
+     *
+     * The claim is per provider, and a save asks for it without waiting. A save that has waited
+     * for the turn takes it the moment it is freed and asks for the claim next, so with the claim
+     * given back after the turn the two met in that gap now and then: the claim was found held and
+     * the save that had only had to wait was held back, announced as kept inside the app and, in a
+     * drain that was ending, not sent.
+     *
+     * Read off the threads instead of raced: the claim registry's monitor is held here, which stops
+     * whoever gives a claim back or takes one. The first drain, let go, comes to give its claim
+     * back and stops there. The second must still be waiting for the turn, not at the registry.
+     */
+    @Test
+    fun `a save waiting for its turn is not handed it before the write in flight gives back the provider claim`() {
+        val record = File(mirror.path + SafSyncEngine.SYNCED_RECORD_SUFFIX)
+        record.writeText(SafSyncEngine.RECORD_HEADER)
+        val (_, restored, oldDrain) = twoDrainsOneHeld()
+        val newDrain = drain(restored).also { it.start() }
+        newDrain.join(400)
+        assertTrue(newDrain.isAlive, "the second drain gave up at once instead of waiting its turn")
+
+        val registry = SafSyncEngine::class.java.getDeclaredField("providerMutations")
+            .apply { isAccessible = true }.get(null)!!
+        synchronized(registry) {
+            release.countDown()
+            // Generous: the polling stops as soon as the first drain is there, and a loaded machine is slow to get it there.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            while (oldDrain.state != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(Thread.State.BLOCKED, oldDrain.state, "the first drain never came to give its claim back")
+            assertTrue(
+                waitsOnHeldTurn(mirror, newDrain),
+                "the second drain was handed the turn while the first still held the provider claim",
+            )
+        }
+        oldDrain.join(15_000)
+        newDrain.join(15_000)
+
+        assertFalse(oldDrain.isAlive)
+        assertFalse(newDrain.isAlive)
+        assertEquals("A1", text("a.txt"))
+        assertEquals("B1", text("b.txt"), "the second save was held back and not sent")
+        assertEquals(emptyList<String>(), lost, "a save that only had to wait was announced as lost")
     }
 
     @Test

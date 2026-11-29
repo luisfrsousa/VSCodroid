@@ -7,6 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const http = require('node:http');
 const { execFileSync } = require('node:child_process');
+const { applyFixturePatch } = require('./lib/apply-fixture-patch');
 const { stripTypeScriptTypes } = require('node:module');
 const { EventEmitter } = require('node:events');
 const { createHash } = require('node:crypto');
@@ -29,7 +30,7 @@ function loadFixture(fixture, relative, patch, globals, exported, prepareSource 
     const destination = path.join(temporary, relative);
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.copyFileSync(path.join(__dirname, 'fixtures', fixture), destination);
-    execFileSync('git', ['apply', '--include=' + relative, path.join(root, 'patches', patch)], { cwd: temporary });
+    applyFixturePatch(temporary, path.join(root, 'patches', patch), { include: [relative], changes: [relative] });
     const source = prepareSource(fs.readFileSync(destination, 'utf8')).replace(/^export /gm, '');
     const context = { ...globals };
     vm.runInNewContext(stripTypeScriptTypes(source, { mode: 'transform', sourceUrl: relative }) +
@@ -75,7 +76,8 @@ function deferred() { let resolve; const promise = new Promise(answer => { resol
 class Store {
     constructor() { this.items = []; this.disposed = false; }
     add(item) { if (this.disposed) item.dispose(); else this.items.push(item); return item; }
-    dispose() { if (this.disposed) return; this.disposed = true; for (const item of this.items.splice(0)) item.dispose(); }
+    clear() { for (const item of this.items.splice(0)) item.dispose(); }
+    dispose() { if (this.disposed) return; this.disposed = true; this.clear(); }
 }
 class Disposable { constructor() { this.store = new Store(); } _register(item) { return this.store.add(item); } dispose() { this.store.dispose(); } }
 class Emitter {
@@ -194,7 +196,7 @@ function hostFixture(mode) {
         '0036-exit-when-the-editor-cannot-bind.patch',
         { console: { error() {} }, process: { exit(code) { calls.exits.push(code); throw exited; } } },
         'installListenerErrors', source => { listenerSource = source; return source; });
-    execFileSync('python3', ['-c', `
+    execFileSync('python3', ['-B', '-c', `
 import importlib.util, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 spec = importlib.util.spec_from_file_location('fingerprints', root / 'scripts/check-patch-fingerprints.py')

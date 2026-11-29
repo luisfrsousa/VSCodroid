@@ -96,6 +96,7 @@ class SafLiveDeviceEditTest {
     /** What the engine's held-back saves are timed by, `SystemClock.elapsedRealtime()`. */
     private var clock = 0L
     private val failed = mutableListOf<File>()
+    private val preservedNotices = mutableListOf<List<File>>()
 
     /** What the engine said it kept in the device folder when a delete would have taken it. */
     private val kept = mutableListOf<File>()
@@ -105,6 +106,7 @@ class SafLiveDeviceEditTest {
      * changed since the editor read it, rather than because the editor never had it.
      */
     private val keptAsChanged = mutableListOf<Boolean>()
+    private val localPreservedNotices = mutableListOf<List<File>>()
 
     /** Whether the device holds `notes.txt` at all; the editor can delete and make it again. */
     private var deviceHasDocument = true
@@ -127,6 +129,19 @@ class SafLiveDeviceEditTest {
 
     /** How many of the next `"wt"` streams fail at their first byte, before anything lands. */
     private var failWriteStreams = 0
+
+    /** How many of the next `"wt"` opens the provider answers with no stream at all, so nothing is written. */
+    private var refusedWriteStreams = 0
+
+    /** Where set, a read of the document ends after this many bytes, whatever size the provider reports. */
+    private var readEndsAfter: Int? = null
+
+    /**
+     * How many of the next write streams truncate the document as `"wt"` does at open and then fail after [cutShortBytes]
+     * bytes, leaving the document holding the leading bytes of what was being written.
+     */
+    private var cutShortStreams = 0
+    private var cutShortBytes = 0
 
     /** How the provider reports a write; null for one whose stamp is final at close(). */
     private var lateStamp: LateStamp? = null
@@ -215,7 +230,7 @@ class SafLiveDeviceEditTest {
             if (firstArg<Uri>() in gone) throw FileNotFoundException("deleted by another app")
             if (!deviceReadable) throw IOException("offline")
             val text = if (firstArg<Uri>() === uris[OTHER_ID]) otherText!! else deviceText
-            object : ByteArrayInputStream(text.toByteArray()) {
+            object : ByteArrayInputStream(text.toByteArray().let { bytes -> readEndsAfter?.let { bytes.copyOf(minOf(it, bytes.size)) } ?: bytes }) {
                 override fun read(b: ByteArray, off: Int, len: Int) =
                     super.read(b, off, len).also { if (it > 0) bytesRead += it }
 
@@ -224,7 +239,23 @@ class SafLiveDeviceEditTest {
         }
         every { resolver.openOutputStream(any(), "wt") } answers {
             if (firstArg<Uri>() in gone) throw FileNotFoundException("deleted by another app")
-            if (failWriteStreams > 0) {
+            if (refusedWriteStreams > 0) {
+                refusedWriteStreams--
+                return@answers null
+            }
+            if (cutShortStreams > 0) {
+                cutShortStreams--
+                land(ByteArray(0))
+                object : OutputStream() {
+                    private val written = ByteArrayOutputStream()
+
+                    override fun write(b: Int) {
+                        if (written.size() >= cutShortBytes) throw IOException("cut short")
+                        written.write(b)
+                        land(written.toByteArray())
+                    }
+                }
+            } else if (failWriteStreams > 0) {
                 failWriteStreams--
                 object : OutputStream() {
                     override fun write(b: Int) = throw IOException("cut short")
@@ -241,6 +272,14 @@ class SafLiveDeviceEditTest {
         every { context.filesDir } returns File(root, "files").apply { mkdirs() }
         engine = SafSyncEngine(context)
         engine.onWriteBackFailed = { failed += it }
+        runCatching { engine.javaClass.getDeclaredField("onDeviceCopiesPreserved") }.getOrNull()?.let { listener ->
+            listener.isAccessible = true
+            listener.set(engine, { files: List<File> -> preservedNotices += files })
+        }
+        runCatching { engine.javaClass.getDeclaredField("onLocalCopiesPreserved") }.getOrNull()?.let { listener ->
+            listener.isAccessible = true
+            listener.set(engine, { files: List<File> -> localPreservedNotices += files })
+        }
         engine.onKeptOnDevice = { file, _, changed ->
             kept += file
             keptAsChanged += changed
@@ -583,6 +622,62 @@ class SafLiveDeviceEditTest {
             "the save replaced another app's edit with no copy of it anywhere",
         )
         assertEquals("typed in the editor", deviceText, "the save did not reach the device")
+        assertEquals(listOf(listOf("notes.txt.device-$editedAt")), preservedNotices.map { batch -> batch.map { it.name } })
+    }
+
+    /**
+     * A save the watcher delivered is recorded with the mirror copy's time, and the provider
+     * stamps the write with a time of its own, so after a delivered save the two never agree. The
+     * next open read that disagreement as another app's edit: an edit made since and not yet sent
+     * had the device copy, which is this app's own earlier save, kept beside the file as a
+     * `.device-` copy and announced as a device edit. The record carries the delivered bytes'
+     * digest, and those are what decide.
+     */
+    @Test
+    fun `a reopen after a delivered save keeps no copy of that save when the mirror was edited since`() {
+        open()
+        save("delivered save")
+        File(mirror, "notes.txt").writeText("edited since, never sent")
+
+        open()
+
+        assertEquals(emptyMap<String, String>(), deviceCopies(), "this app's own delivered save was kept as a device edit")
+        assertTrue(preservedNotices.isEmpty(), "a device edit was announced that nobody made")
+        assertEquals("edited since, never sent", deviceText)
+    }
+
+    /** The same reopen after another app rewrote the delivered save at the same length: its bytes are kept. */
+    @Test
+    fun `a reopen still keeps another app's edit of a delivered save that has the same length`() {
+        open()
+        save("delivered save")
+        editOnDevice("DELIVERED SAVE")
+        File(mirror, "notes.txt").writeText("edited since, never sent")
+
+        open()
+
+        assertEquals(listOf("DELIVERED SAVE"), deviceCopies().values.toList(), "another app's edit was taken for this app's save")
+    }
+
+    @Test
+    fun `a sync that preserves two device edits reports one batch with both names`() {
+        otherText = "original other"
+        open()
+        editOnDevice("changed notes")
+        otherText = "changed other"
+        otherModified += 60_000
+        val notesStamp = deviceModified
+        val otherStamp = otherModified
+        File(mirror, "notes.txt").apply { writeText("local notes"); setLastModified(deviceModified + 60_000) }
+        File(mirror, "other.txt").apply { writeText("local other"); setLastModified(otherModified + 60_000) }
+
+        open()
+
+        assertEquals(1, preservedNotices.size)
+        assertEquals(
+            setOf("notes.txt.device-$notesStamp", "other.txt.device-$otherStamp"),
+            preservedNotices.single().map { it.name }.toSet(),
+        )
     }
 
     @Test
@@ -597,6 +692,7 @@ class SafLiveDeviceEditTest {
             "this app's own earlier save was kept as if another app had written it",
         )
         assertEquals("second save", deviceText)
+        assertTrue(preservedNotices.isEmpty(), "identical device bytes were announced as a preserved edit")
     }
 
     /**
@@ -1033,6 +1129,7 @@ class SafLiveDeviceEditTest {
         assertEquals(1, writes, "a save went over a device copy nothing could read")
         assertEquals("first save", deviceText)
         assertEquals(listOf(File(mirror, "notes.txt").absolutePath), failed.map { it.absolutePath })
+        assertTrue(preservedNotices.isEmpty(), "a failed preservation was announced as kept")
     }
 
     /**
@@ -2017,6 +2114,103 @@ class SafLiveDeviceEditTest {
     }
 
     /**
+     * A write cut short by the provider leaves the leading bytes of the mirror file on the
+     * device, and the journal line of the write stands. The next save of the file meets a
+     * document that changed since this engine wrote it, and those bytes are this app's own:
+     * keeping them as a `.device-` copy put a half-written file in the person's folder and
+     * told them another app had edited it.
+     */
+    @Test
+    fun `a save after this app's own write was cut short keeps no device copy`() {
+        open()
+        cutShortBytes = 4
+        cutShortStreams = 2
+        save("first save, long enough to be cut")
+        assertEquals("firs", deviceText)
+
+        save("first save, long enough to be cut, and more")
+
+        assertEquals(
+            emptyMap<String, String>(), deviceCopies(),
+            "this app's own cut-short bytes were kept as if another app had written them",
+        )
+        assertEquals("first save, long enough to be cut, and more", deviceText)
+        assertEquals(emptyList<List<File>>(), preservedNotices, "the person was told another app had edited the file")
+    }
+
+    /**
+     * The journal line is what makes the leading bytes this app's own. Without one, a document
+     * that is a prefix of the mirror file is what another app leaves when it deletes the end of
+     * the text, and it is kept.
+     */
+    @Test
+    fun `a prefix of the mirror file that another app left is still kept`() {
+        open()
+        save("first save, long enough")
+        editOnDevice("first save")
+
+        save("first save, long enough, and more")
+
+        assertEquals(setOf("first save"), deviceCopies().values.toSet(), "another app's edit was not kept")
+        assertEquals("first save, long enough, and more", deviceText)
+    }
+
+    /**
+     * A save the provider refused before it wrote anything leaves the journal line of the write, and nothing of
+     * this app's on the device. A document that is then a prefix of the mirror file is what another app left,
+     * here by deleting the end of the text: the line made it read as this app's own cut-short write, and the
+     * next save went over it with nothing kept and nothing said.
+     */
+    @Test
+    fun `a save after one the provider refused before writing keeps what another app cut`() {
+        open()
+        refusedWriteStreams = 2
+        save("v1 and the rest")
+        assertEquals("v1", deviceText, "the fixture's refused save reached the device")
+        editOnDevice("v")
+
+        save("v1 and the rest, again")
+
+        assertEquals(setOf("v"), deviceCopies().values.toSet(), "another app's edit was not kept")
+        assertEquals("v1 and the rest, again", deviceText)
+        assertEquals(1, preservedNotices.size, "the person was not told another app's edit was kept")
+    }
+
+    /** The same line met by the next open of the folder rather than the next save. */
+    @Test
+    fun `an open after a save the provider refused before writing keeps what another app cut`() {
+        open()
+        refusedWriteStreams = 2
+        save("v1 and the rest")
+        editOnDevice("v")
+
+        open()
+
+        assertEquals(setOf("v"), deviceCopies().values.toSet(), "another app's edit was not kept")
+        assertEquals(1, preservedNotices.size, "the person was not told another app's edit was kept")
+    }
+
+    /**
+     * A provider stream that ends before the size the provider reports holds only part of the document. Read to
+     * its end, the part was a prefix of the mirror file, which with this app's own cut-short write in the journal
+     * passed for that write, and the save went over another app's edit.
+     */
+    @Test
+    fun `a device stream that ends before its reported size is not taken for this app's cut-short write`() {
+        open()
+        cutShortBytes = 4
+        cutShortStreams = 2
+        save("first save, long enough to be cut")
+        assertEquals("firs", deviceText)
+        editOnDevice("first edit by another app")
+        readEndsAfter = 4
+
+        save("first save, long enough to be cut, and more")
+
+        assertEquals("first edit by another app", deviceText, "another app's edit was written over")
+    }
+
+    /**
      * Without a clock every copy is named `.device-0`, and a set-aside replaces its
      * destination, so the second one of a session used to destroy the first.
      */
@@ -2251,6 +2445,60 @@ class SafLiveDeviceEditTest {
         assertEquals("editor save", File(mirror, "notes.txt").readText())
         assertTrue(deviceCopies().isEmpty())
         assertEquals(1, failed.size)
+    }
+
+    @Test
+    fun `a sync that sets aside one diverged mirror copy as local announces its name and an identical copy is silent`() {
+        open()
+        editOnDevice("newer on device")
+        File(mirror, "notes.txt").apply {
+            writeText("older local edit")
+            setLastModified(deviceModified - 1_000)
+        }
+
+        open()
+
+        assertEquals(1, localPreservedNotices.size, "one local copy notice was expected")
+        val noticed = localPreservedNotices.single().single()
+        assertTrue(noticed.name.startsWith("notes.txt" + SafSyncEngine.LOCAL_COPY_SUFFIX))
+        assertEquals("older local edit", noticed.readText())
+        assertEquals("newer on device", File(mirror, "notes.txt").readText())
+
+        localPreservedNotices.clear()
+        editOnDevice("same bytes")
+        File(mirror, "notes.txt").apply {
+            writeText("same bytes")
+            setLastModified(deviceModified - 1_000)
+        }
+
+        open()
+
+        assertTrue(localPreservedNotices.isEmpty(), "identical mirror bytes were announced as a preserved local copy")
+    }
+
+    @Test
+    fun `a sync that sets aside multiple diverged mirror copies as local reports one batch`() {
+        otherText = "initial other"
+        open()
+        editOnDevice("device notes")
+        otherText = "device other"
+        otherModified = deviceModified
+        File(mirror, "notes.txt").apply {
+            writeText("local notes")
+            setLastModified(deviceModified - 1_000)
+        }
+        val conflictDir = File(mirror, "other.txt")
+        assertTrue(conflictDir.delete())
+        assertTrue(conflictDir.mkdirs())
+        File(conflictDir, "child.txt").writeText("local dir child")
+
+        open()
+
+        assertEquals(1, localPreservedNotices.size, "one batched notice was expected for one initial sync")
+        val batchNames = localPreservedNotices.single().map { it.name }
+        assertEquals(2, batchNames.size)
+        assertTrue(batchNames.any { it.startsWith("notes.txt" + SafSyncEngine.LOCAL_COPY_SUFFIX) })
+        assertTrue(batchNames.any { it.startsWith("other.txt" + SafSyncEngine.LOCAL_COPY_SUFFIX) })
     }
 
     private companion object {

@@ -45,7 +45,7 @@ const path = require('path');
 const vm = require('vm');
 
 const MAIN_ACTIVITY = path.join(
-    __dirname, '..', 'android/app/src/main/kotlin/com/vscodroid/MainActivity.kt',
+    __dirname, '..', 'android/app/src/main/kotlin/com/vscodroid/MainActivityPageScripts.kt',
 );
 
 const STRIP_SELECTOR = '.part.statusbar > .right-items';
@@ -56,7 +56,7 @@ const STRIP_SELECTOR = '.part.statusbar > .right-items';
  */
 function extractScript() {
     const lines = fs.readFileSync(MAIN_ACTIVITY, 'utf8').split('\n');
-    const fn = lines.findIndex((l) => l.includes('private fun injectTouchTargetCSS()'));
+    const fn = lines.findIndex((l) => l.includes('internal fun MainActivity.injectTouchTargetCSS()'));
     assert.notStrictEqual(
         fn, -1,
         'injectTouchTargetCSS() is gone from MainActivity.kt, so this check has nothing to ' +
@@ -148,9 +148,14 @@ check('the stylesheet keeps the entries on one row, inside the coarse-pointer bl
     }
     assert.ok(rule < end, 'the rule is outside the coarse-pointer block');
     const declarations = css.slice(rule, css.indexOf('}', rule));
-    for (const d of ['flex-wrap: nowrap', 'overflow-x: hidden', 'min-width: 0']) {
+    for (const d of ['flex-wrap: nowrap', 'overflow-x: auto', 'scrollbar-width: none', 'min-width: 0']) {
         assert.ok(declarations.includes(d), `the rule lost ${d}`);
     }
+    assert.ok(!declarations.includes('overflow-x: hidden'), 'overflow-x must allow scrolling rather than hidden');
+    assert.ok(
+        css.includes(STRIP_SELECTOR + '::-webkit-scrollbar') && css.includes('display: none'),
+        'webkit scrollbar must stay hidden on the status strip',
+    );
 });
 
 check('four listeners on the window, in the capture phase and passive', () => {
@@ -262,6 +267,140 @@ check('running the script again installs nothing twice', () => {
     page.run();
     assert.strictEqual(page.appended.length, 1);
     assert.strictEqual(page.listeners.length, 4);
+});
+
+function makeStatusPage({ stripRect = { left: 134, right: 407, width: 273 }, items } = {}) {
+    const listeners = [];
+    const stripListeners = [];
+    const appended = [];
+    let scrollLeft = 0;
+    const itemEls = items.map((spec) => {
+        const el = {
+            id: spec.id,
+            style: { visibility: '' },
+            getBoundingClientRect: () => ({
+                left: spec.left - scrollLeft,
+                right: spec.right - scrollLeft,
+                width: spec.right - spec.left,
+            }),
+            closest(selector) {
+                if (selector === '.statusbar-item') return el;
+                return selector === STRIP_SELECTOR ? strip : null;
+            },
+        };
+        el.child = {
+            closest(selector) {
+                if (selector === '.statusbar-item') return el;
+                return selector === STRIP_SELECTOR ? strip : null;
+            },
+        };
+        return el;
+    });
+    const statusbarEl = {
+        getBoundingClientRect: () => ({ left: 0, right: 407, width: 407 }),
+        querySelector: (selector) => (selector === '.right-items' ? strip : null),
+    };
+    const strip = {
+        scrollWidth: 668,
+        clientWidth: stripRect.width,
+        get scrollLeft() { return scrollLeft; },
+        set scrollLeft(v) { scrollLeft = v; },
+        getBoundingClientRect: () => ({ ...stripRect }),
+        querySelectorAll: (selector) => (selector === '.statusbar-item' ? itemEls : []),
+        addEventListener: (type, fn, options) => stripListeners.push({ type, fn, options }),
+    };
+    const document = {
+        getElementById: (id) => appended.find((e) => e.id === id) || null,
+        createElement: () => ({ id: '', textContent: '' }),
+        head: { appendChild: (el) => appended.push(el) },
+        body: {},
+        querySelector(selector) {
+            if (selector === STRIP_SELECTOR) return strip;
+            if (selector === '.part.statusbar') return statusbarEl;
+            return null;
+        },
+    };
+    const window = {
+        addEventListener: (type, fn, options) => listeners.push({ type, fn, options }),
+    };
+    const context = vm.createContext({ window, document });
+    return {
+        strip, statusbarEl, itemEls, stripRect, listeners, stripListeners,
+        entry: itemEls[0],
+        run: () => vm.runInContext(SCRIPT, context),
+        fire(type, event) {
+            for (const l of listeners.filter((x) => x.type === type)) l.fn(event);
+        },
+        fireStrip(type, event) {
+            for (const l of stripListeners.filter((x) => x.type === type)) l.fn(event);
+        },
+    };
+}
+
+check('off-screen right-side status items remain visible in the accessibility tree and keyboard focus order', () => {
+    const page = makeStatusPage({
+        items: [
+            { id: 'status.notifications', left: 363, right: 407 },
+            { id: 'status.workbench.keyboardLayout', left: 119, right: 210 },
+            { id: 'status.editor.mode', left: 35, right: 119 },
+        ],
+    });
+    page.run();
+    for (const el of page.itemEls) {
+        assert.strictEqual(el.style.visibility, '', `${el.id} must not be set to visibility: hidden`);
+    }
+    drag(page, page.entry, 200, 320);
+    assert.strictEqual(page.strip.scrollLeft, -120);
+    for (const el of page.itemEls) {
+        assert.strictEqual(el.style.visibility, '', `${el.id} must stay accessible after panning`);
+    }
+});
+
+check('focusin on an off-screen left status item scrolls it cleanly into view', () => {
+    const page = makeStatusPage({
+        items: [
+            { id: 'status.notifications', left: 363, right: 407 },
+            { id: 'status.workbench.keyboardLayout', left: 119, right: 210 },
+            { id: 'status.editor.mode', left: 35, right: 119 },
+        ],
+    });
+    page.run();
+    assert.ok(
+        page.stripListeners.some((l) => l.type === 'focusin'),
+        'expected focusin listener on .part.statusbar > .right-items',
+    );
+    page.fireStrip('focusin', { target: page.itemEls[2].child });
+    const rect = page.itemEls[2].getBoundingClientRect();
+    assert.ok(rect.left >= page.stripRect.left, `focused left item stayed clipped on left: ${rect.left} < ${page.stripRect.left}`);
+    assert.ok(rect.right <= page.stripRect.right, `focused left item overflowed right: ${rect.right} > ${page.stripRect.right}`);
+});
+
+check('focusin on an off-screen right item after panning scrolls it back into view', () => {
+    const page = makeStatusPage({
+        items: [
+            { id: 'status.notifications', left: 363, right: 407 },
+            { id: 'status.editor.mode', left: 35, right: 119 },
+        ],
+    });
+    page.run();
+    drag(page, page.entry, 200, 320);
+    assert.strictEqual(page.strip.scrollLeft, -120);
+    page.fireStrip('focusin', { target: page.itemEls[0] });
+    const rect = page.itemEls[0].getBoundingClientRect();
+    assert.ok(rect.left >= page.stripRect.left, `focused right item clipped on left: ${rect.left}`);
+    assert.ok(rect.right <= page.stripRect.right, `focused right item stayed clipped on right: ${rect.right}`);
+});
+
+check('focusin on an already-visible item leaves scrollLeft unchanged', () => {
+    const page = makeStatusPage({
+        items: [
+            { id: 'status.notifications', left: 363, right: 407 },
+            { id: 'status.editor.selection', left: 210, right: 300 },
+        ],
+    });
+    page.run();
+    page.fireStrip('focusin', { target: page.itemEls[1] });
+    assert.strictEqual(page.strip.scrollLeft, 0);
 });
 
 let failed = 0;

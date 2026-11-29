@@ -26,19 +26,23 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
-WORK_DIR="${WORK_DIR:-$ROOT_DIR/.build/native-addons}"
+# Movable through a name of this script's own, never a generic WORK_DIR a shell
+# may have exported for something else: this script deletes WORK_DIR/src/<pkg>.
+WORK_DIR="${NATIVE_ADDONS_WORK_DIR:-$ROOT_DIR/.build/native-addons}"
 OUTPUT_ROOT="${OUTPUT_ROOT:-$ROOT_DIR/android/app/src/main/assets/vscode-reh}"
 # Not derived from OUTPUT_ROOT: that is the server tree, which can be redirected
 # and which package-assets.sh replaces wholesale. This path is also the value of
 # ZEROMQ_PREBUILD in Environment.kt, relative to filesDir.
 ZEROMQ_OUTPUT="${ZEROMQ_OUTPUT:-$ROOT_DIR/android/app/src/main/assets/usr/lib/node-addons/zeromq}"
 
-# Must match remote/.npmrc `target` at the VS Code tag AND the bundled
-# libnode.so. A mismatch changes NODE_MODULE_VERSION and every addon here is
-# rejected at load with no useful message: terminals stop working and the log
-# says only that a module could not be loaded. The check at the end compares the
-# headers used here against the runtime actually being shipped, so the two
-# cannot drift apart silently.
+# Must have the major of remote/.npmrc `target` at the VS Code tag and of the
+# bundled libnode.so. NODE_MODULE_VERSION moves with the major, and a different
+# one gets every addon here rejected at load with no useful message: terminals
+# stop working and the log says only that a module could not be loaded. The rest
+# of the version may differ, and does at the 1.141.2 pin (`target` 24.21.0,
+# these headers 24.18.0). The check at the end compares the major of these
+# headers with the runtime actually being shipped, so those two cannot drift
+# apart silently; nothing here reads remote/.npmrc.
 NODE_VERSION="${NODE_VERSION:-24.18.0}"
 
 # What node-v$NODE_VERSION-headers.tar.gz must hash to, for the version on the
@@ -56,9 +60,13 @@ NODE_VERSION="${NODE_VERSION:-24.18.0}"
 NODE_HEADERS_SHA256="6c7d41d83c3481d2301115b8ce4a44b7d4fbfa52859b1aac14f445d460137887"
 
 TARGET=aarch64-linux-android
-# The app's minSdk, so the compiler refuses a libc call the oldest supported
-# device does not have.
+# One level above the app's minSdk, which is 29, and on purpose: libc++'s headers
+# pick the timed wait from this number, and at 29 they pick the wall clock for
+# every release (see cond-clockwait.c). The one call that costs on Android 10 is
+# wrapped there, and verify() refuses any other name Bionic gained after
+# $MIN_API, which is the check the compiler made when the two levels were equal.
 API=30
+MIN_API=29
 
 # Android 16 requires 16 KB-aligned segments. NDK r28+ defaults to this and r27
 # does not, so passing it explicitly is what makes the result independent of
@@ -278,8 +286,9 @@ pack_pinned() {
     local pkg=$1 version=$2 expected=$3 dest=$4
 
     if [ ! -f "$dest" ]; then
-        # Resolved before the cd below, so a relative WORK_DIR (the script
-        # accepts one) still names the same file from inside the scratch dir.
+        # Resolved before the cd below, so a relative NATIVE_ADDONS_WORK_DIR
+        # (the script accepts one) still names the same file from inside the
+        # scratch dir.
         local dest_abs scratch
         dest_abs="$(cd "$(dirname "$dest")" && pwd)/$(basename "$dest")"
         scratch=$(mktemp -d "$WORK_DIR/pack.XXXXXX")
@@ -391,6 +400,19 @@ verify() {
             "it must link with ADDON_LINK_FLAGS" >&2
         return 1
     fi
+
+    # Bionic versions each export by the release that added it: LIBC_Q is API 29,
+    # LIBC_R is 30, and so on up the alphabet. A strong reference to anything
+    # after $MIN_API's letter fails dlopen on that release; a weak one resolves
+    # to null there and is the caller's to test. [R-Z] is everything after Q: a
+    # literal, right for a MIN_API of 29 and to be revisited with it.
+    local late
+    late=$("$READELF" --dyn-syms -W "$out" \
+        | awk '$5 == "GLOBAL" && $7 == "UND" && $8 ~ /@LIB[A-Z]*_[R-Z]$/ {print $8}') || return 1
+    if [ -n "$late" ]; then
+        echo "  ERROR: $name needs what Bionic gained after API $MIN_API:" $late >&2
+        return 1
+    fi
     printf '  ok   %-24s %8s bytes\n' "$name" "$(wc -c < "$out" | tr -d ' ')"
 }
 
@@ -443,13 +465,19 @@ WATCHER_SRC=$(fetch @parcel/watcher "$WATCHER_VERSION" "$WATCHER_SHA256" \
 #
 # Android has inotify, so that backend is the one that matters; watchman stays
 # compiled in and inert because nothing serves its socket here.
+#
+# CLOCKWAIT_FLAGS because Debounce waits with a timeout, which at API $API is
+# pthread_cond_clockwait, and Android 10 has no such function.
+"$CC" -c -fPIC -O2 -o "$WORK_DIR/cond-clockwait.o" "$SCRIPT_DIR/cond-clockwait.c"
+CLOCKWAIT_FLAGS=(-Wl,--wrap=pthread_cond_clockwait "$WORK_DIR/cond-clockwait.o")
 compile "$WATCHER_SRC" "$OUTPUT_ROOT/node_modules/@parcel/watcher/build/Release/watcher.node" \
     src/binding.cc src/Watcher.cc src/Backend.cc src/DirTree.cc src/Glob.cc \
     src/Debounce.cc \
     src/watchman/BSER.cc src/watchman/WatchmanBackend.cc \
     src/shared/BruteForceBackend.cc src/linux/InotifyBackend.cc src/unix/legacy.cc \
     -- -fexceptions -DNAPI_DISABLE_CPP_EXCEPTIONS \
-       -DWATCHMAN -DINOTIFY -DBRUTE_FORCE -DNODE_GYP_MODULE_NAME=watcher
+       -DWATCHMAN -DINOTIFY -DBRUTE_FORCE -DNODE_GYP_MODULE_NAME=watcher \
+       "${CLOCKWAIT_FLAGS[@]}"
 verify "$OUTPUT_ROOT/node_modules/@parcel/watcher/build/Release/watcher.node" @parcel/watcher || failed=1
 check_pair @parcel/watcher "$WATCHER_VERSION" "$OUTPUT_ROOT/node_modules/@parcel/watcher/package.json" || failed=1
 
@@ -599,6 +627,7 @@ mkdir -p "$(dirname "$ZEROMQ_OUT")"
     "${PAGE_SIZE_FLAGS[@]}" \
     -DNAPI_CPP_EXCEPTIONS -DZMQ_STATIC \
     -DNODE_GYP_MODULE_NAME=zeromq -DBUILDING_NODE_EXTENSION \
+    "${CLOCKWAIT_FLAGS[@]}" \
     -I"$NODE_INCLUDE" \
     -I"$ZEROMQ_SRC/node_modules/node-addon-api" \
     -I"$LIBZMQ_PREFIX/include" \
@@ -698,6 +727,7 @@ class Logger {
 		this._level = globalLevel;
 		this._raw = false;
 		this._reported = false;
+		this._dropped = false;
 		// Deliberately not caught: a logger that cannot open its file must
 		// reject, so the caller's own catch prints why. Swallowing here is
 		// what turns an unwritable log directory back into silence.
@@ -742,7 +772,16 @@ class Logger {
 	}
 
 	_write(level, message) {
-		if (level < this._level || this._fd === null) return;
+		if (level < this._level || this._dropped) return;
+		if (this._fd === null) {
+			try {
+				this._fd = fs.openSync(this._filepath, 'a');
+				this._size = fs.fstatSync(this._fd).size;
+			} catch (err) {
+				this._report(err);
+				return;
+			}
+		}
 		const line = this._raw
 			? `${message}\n`
 			: `${stamp()} [${LEVEL_NAMES[level]}] ${message}\n`;
@@ -775,6 +814,7 @@ class Logger {
 	clearFormatters() { this._raw = true; }
 
 	drop() {
+		this._dropped = true;
 		if (this._fd === null) return;
 		try { fs.closeSync(this._fd); } catch (err) { this._report(err); }
 		this._fd = null;
@@ -851,6 +891,42 @@ roller.setLevel(0);
 for (let i = 0; i < 12; i++) roller.info(`line-${i}-padded-to-force-a-roll`);
 roller.drop();
 if (!fs.existsSync(path.join(dir, "roll.1.log"))) fail("the 64-byte limit did not roll the file");
+
+// A temporary rotation error must not disable a live logger, while drop stays final.
+for (const fault of ['rename', 'open']) {
+	for (const dropAfterFailure of [false, true]) {
+		const file = path.join(dir, `${fault}-${dropAfterFailure}.log`);
+		const recovering = await spdlog.createAsyncRotatingLogger('recovery', file, 64, 3);
+		recovering.clearFormatters();
+		recovering.info('before-failure');
+		const rename = fs.renameSync;
+		const open = fs.openSync;
+		let faultCount = 0;
+		const denied = () => { faultCount++; return Object.assign(new Error('temporary rotation refusal'), { code: 'EACCES' }); };
+		try {
+			fs.renameSync = function (from, to) {
+				if (fault === 'rename' && from === file) throw denied();
+				return rename.call(this, from, to);
+			};
+			fs.openSync = function (name, flags, ...rest) {
+				if (fault === 'open' && name === file && flags === 'a') throw denied();
+				return open.call(this, name, flags, ...rest);
+			};
+			recovering.info('x'.repeat(80));
+			if (dropAfterFailure) recovering.drop();
+		} finally {
+			fs.renameSync = rename;
+			fs.openSync = open;
+		}
+		if (faultCount !== 1) fail(`${fault}: the controlled rotation error was not reached once`);
+		recovering.info('after-recovery');
+		const wroteAfter = fs.existsSync(file) && fs.readFileSync(file, 'utf8').includes('after-recovery');
+		if (wroteAfter === dropAfterFailure) fail(`${fault}: ${dropAfterFailure ? 'drop reopened the logger' : 'the live logger did not recover'}`);
+		recovering.drop();
+		recovering.info('after-drop');
+		if (fs.existsSync(file) && fs.readFileSync(file, 'utf8').includes('after-drop')) fail(`${fault}: drop allowed another write`);
+	}
+}
 
 fs.rmSync(dir, { recursive: true, force: true });
 if (failed) process.exit(1);

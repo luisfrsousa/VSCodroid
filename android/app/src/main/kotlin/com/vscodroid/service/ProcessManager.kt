@@ -2,6 +2,8 @@ package com.vscodroid.service
 
 import android.app.ActivityManager
 import android.content.Context
+import android.system.OsConstants
+import com.vscodroid.setup.commentsBlanked
 import com.vscodroid.util.Environment
 import com.vscodroid.util.Logger
 import com.vscodroid.util.PortFinder
@@ -64,11 +66,12 @@ class ProcessManager internal constructor(
     /**
      * The spawned bootstrap, and the thread watching it.
      *
-     * Volatile for the same reason as the flags below, and the two threads are
-     * named there too: both are written on whichever thread called [startServer],
-     * which `NodeService.launchServer` puts on `Dispatchers.IO`, and both are read
-     * and written on the main thread by [stopServer], which the notification's
-     * Stop action and `Service.onDestroy` both reach. Without it the second stop
+     * Volatile for the same reason as the flags below: both are written on
+     * whichever thread called [startServer], which `NodeService.launchServer`
+     * puts on `Dispatchers.IO`, and both are read and written by [stopServer],
+     * which runs on the thread `NodeService.shutdown` starts for the
+     * notification's Stop, and on the main thread from `Service.onDestroy`.
+     * Without it the second stop
      * that `NodeService.shutdown` documents as the reaper for a process spawned
      * inside its own window has no happens-before edge to that write, so it can
      * read null over a live process and leave Node running with no service and no
@@ -253,6 +256,113 @@ class ProcessManager internal constructor(
     val port: Int get() = _port
 
     /**
+     * The home port this process had to start without, once, or 0.
+     *
+     * The page is then on another origin, so the settings, sign-ins and open
+     * editors the workbench stored under home are not there. They are not lost
+     * either: home is still the remembered port, and the next cold start, or a
+     * start after [releaseAwayOrigin], tries it first.
+     *
+     * Kept by the gateway, which holds the origin for the life of the application
+     * process, and not by this instance: a service the system recreates in the same
+     * process makes a new manager, which starts on the origin already bound and
+     * would otherwise have nothing to say. Set when a start binds the origin, once
+     * per application process, so it is said once and not again for a restart or a
+     * reload in the same process.
+     */
+    fun takeAwayFromHome(): Int = editorGateway.takeAwayFromHome()
+
+    /**
+     * Gives up a public origin this process bound only because home was busy.
+     *
+     * For a stop the person asked for. The gateway otherwise keeps its port for the
+     * life of the application process, and Android keeps that process cached after
+     * the service stops, so opening the editor again inherited the temporary port
+     * instead of trying home. Home itself is never released here: it stays reserved
+     * against other programs for as long as this process lives.
+     */
+    fun releaseAwayOrigin() {
+        val gateway = editorGateway
+        val bound = gateway.boundPort ?: return
+        val home = PortFinder.rememberedPort(context)
+        if (home <= 0 || bound == home) return
+        if (gateway.release(bound)) {
+            _port = 0
+            Logger.i(tag, "Released the temporary origin $bound; the next start tries $home again")
+        }
+    }
+
+    /**
+     * Gives back a temporary origin that a start refused by a stop bound itself.
+     *
+     * A start can be waiting to bind while Stop and [releaseAwayOrigin] run; it then
+     * binds after them, finds itself stopped, and would leave the listener that the
+     * stop meant to give up. That holds for a start that found a listener bound at its
+     * beginning too: Stop may release that one before the bind, which then opens a new
+     * listener on the same port. Whether the listener bound now was opened by this
+     * start is read from the gateway's count of listeners opened, taken when the start
+     * began ([listenersAtStart]); only starts open listeners, and [startLock] lets one
+     * run at a time, so a count that moved since then moved in this start. Home is
+     * kept, as everywhere: it stays reserved for the life of the process. A listener
+     * this start did not open is left.
+     */
+    private fun releaseOriginOfRefusedStart(
+        gateway: EditorGateway,
+        listenersAtStart: Long,
+        reason: String = "A stop refused this start",
+    ) {
+        if (gateway.listenersOpened == listenersAtStart) return
+        val bound = gateway.boundPort ?: return
+        if (bound == PortFinder.rememberedPort(context)) return
+        if (gateway.release(bound)) {
+            _port = 0
+            Logger.i(tag, "$reason; released the temporary origin $bound it had bound")
+        }
+    }
+
+    /**
+     * Moves a start that followed a survivor to its recorded port, and did not adopt
+     * it, back to home when home can be bound; answers false only when no origin can
+     * be bound at all.
+     *
+     * The survivor's port is taken first because adoption needs it: the survivor was
+     * started for that origin. Once it is not adopted (it fails the proof of this
+     * build or of the run its note names, or it is gone) nothing ties the new editor
+     * to that port, and serving it there would leave the session away from home with
+     * nothing holding home. If home is taken between the check and the bind, the
+     * start stays on the port it had.
+     */
+    private fun leaveUnadoptedSurvivorsPort(gateway: EditorGateway, home: Int): Boolean =
+        rebindAfterUnadoptedSurvivor(gateway, home, _port) > 0
+
+    private fun rebindAfterUnadoptedSurvivor(gateway: EditorGateway, home: Int, away: Int): Int {
+        if (home <= 0 || away == home || !PortFinder.isPortAvailable(home) || !gateway.release(away)) return away
+        _port = 0
+        var rebound = 0
+        for (port in listOf(home, away)) {
+            try {
+                rebound = gateway.bind(port)
+                _port = rebound
+                break
+            } catch (_: IOException) {
+            }
+        }
+        if (rebound == 0) {
+            try {
+                rebound = gateway.bind(PortFinder.getOrAllocatePort(context))
+                _port = rebound
+            } catch (e: IOException) {
+                Logger.e(tag, "Could not reserve the editor origin again", e)
+                serverLog.append("Could not reserve the editor origin: ${e.javaClass.simpleName}: ${e.message}")
+                return 0
+            }
+        }
+        gateway.noteAwayFromHome(if (rebound != home) home else 0)
+        Logger.i(tag, "The editor recorded on $away was not adopted; starting on $rebound")
+        return rebound
+    }
+
+    /**
      * Whether the running server was started with a user-chosen heap ceiling that
      * is HIGHER than the one this device would have been given anyway.
      *
@@ -395,14 +505,20 @@ class ProcessManager internal constructor(
     private var procDir = File("/proc")
 
     /**
-     * How [reapRecordedEditorServer] and [killBootstrap] signal a process. A `var` for the
+     * How [killBootstrap] and [endEditorProcess] send SIGKILL. A `var` for the
      * same reason [procDir] is one: the suite runs on a JVM where `android.os.Process` is a
      * stub, so a test calling through to it could only ever assert that nothing happened.
      */
     internal var killRecordedProcess: (Int) -> Unit = { android.os.Process.killProcess(it) }
 
+    /** How [endEditorProcess] sends the SIGTERM that comes first; a `var` for the same reason. */
+    internal var terminateRecordedProcess: (Int) -> Unit = {
+        android.os.Process.sendSignal(it, OsConstants.SIGTERM)
+    }
+
     /**
-     * The clock [waitForReady] measures its budget on, in nanoseconds.
+     * The clock [waitForReady] measures its budget on, in nanoseconds, and
+     * [endEditorProcess] its wait for a terminated editor.
      *
      * Monotonic, which is the whole requirement: the wall clock is corrected out
      * from under a running app and the poll's bound must not move with it. See
@@ -543,23 +659,41 @@ class ProcessManager internal constructor(
         val editorNote = recordedEditorNote()
         val recorded = editorNote?.let { runCatching { JSONObject(it) }.getOrNull() }
         val inheritedPort = gateway.boundPort
-        _port = inheritedPort ?: _port.takeIf { it > 0 } ?: PortFinder.rememberedPort(context)
-        if (_port == 0) _port = PortFinder.getOrAllocatePort(context)
-
-        // A legacy child owns TCP itself. End it before reserving the same WebView origin.
+        val listenersAtStart = gateway.listenersOpened
+        val home = PortFinder.rememberedPort(context)
+        var candidatePort = inheritedPort ?: _port.takeIf { it > 0 } ?: home
         val recordedSocket = recorded?.let { recordedBackendSocket(it) }
-        if (inheritedPort == null && recorded != null && recordedSocket == null &&
-            portHeldByOurEditorServer(editorNote)) {
-            if (reapRecordedEditorServer("moving the editor behind its private transport", editorNote)) {
-                portFreedByReap()
+        // An editor that outlived the application process is adopted on the port
+        // it was recorded on. That is not home when its process found home busy,
+        // and starting from home would neither adopt it nor end it: both compare
+        // the note's port with this one. So this start continues there, and the
+        // next one without a survivor goes home.
+        val recordedPort = recorded?.optInt("port", 0) ?: 0
+        var followedSurvivor = false
+        if (inheritedPort == null && recordedSocket != null && recordedPort > 0 && recordedPort != candidatePort) {
+            if (portHeldByOurEditorServer(editorNote, recordedPort)) {
+                candidatePort = recordedPort
+                followedSurvivor = true
             }
         }
-        var bound = false
+        if (candidatePort == 0) candidatePort = PortFinder.getOrAllocatePort(context)
+
+        // A legacy child owns TCP itself. End it before reserving the same WebView origin.
+        if (inheritedPort == null && recorded != null && recordedSocket == null &&
+            portHeldByOurEditorServer(editorNote, candidatePort)) {
+            if (reapRecordedEditorServer("moving the editor behind its private transport", editorNote, candidatePort)) {
+                portFreedByReap(candidatePort)
+            }
+        }
+        // The origin this start bound, kept apart from _port: the release that follows the
+        // notification's Stop clears that field under a running start, and the survivor's
+        // note names this port and no other.
+        var origin = 0
         repeat(5) {
-            if (bound) return@repeat
+            if (origin > 0) return@repeat
             try {
-                _port = gateway.bind(_port)
-                bound = true
+                origin = gateway.bind(candidatePort)
+                _port = origin
             } catch (e: IOException) {
                 if (inheritedPort != null || it == 4) {
                     Logger.e(tag, "Could not reserve the editor origin", e)
@@ -567,63 +701,98 @@ class ProcessManager internal constructor(
                     return false
                 }
                 if (recordedSocket != null) {
-                    reapRecordedEditorServer("the public editor origin could not be retained", editorNote)
+                    reapRecordedEditorServer("the public editor origin could not be retained", editorNote, candidatePort)
                 }
-                _port = PortFinder.getOrAllocatePort(context)
+                candidatePort = PortFinder.getOrAllocatePort(context)
             }
         }
-        if (!bound) return false
+        if (origin == 0) return false
+        if (inheritedPort == null) {
+            // The first port an install binds is its home. A start that bound
+            // another because home was busy keeps it for this process only, and
+            // the person is told once: what the workbench stored under home is
+            // not on this origin.
+            if (home == 0) PortFinder.rememberHome(context, origin)
+            gateway.noteAwayFromHome(if (home > 0 && home != origin) home else 0)
+        }
 
         // The private backend may survive the application process, whose TCP listener did not.
         if (editorNote != null && recorded != null && recordedSocket != null &&
-            portHeldByOurEditorServer(editorNote)) {
+            portHeldByOurEditorServer(editorNote, origin)) {
             val owner = recorded.optString("runId", "")
-            synchronized(readinessLock) {
-                if (isShuttingDown || generation != stopGeneration || !canStart()) {
-                    reapRecordedEditorServer("a stop landed before adoption", editorNote)
-                    return false
+            // The reaps below run outside the lock, which [stopServer] takes, on the main thread
+            // when `Service.onDestroy` calls it: each gives the editor up to REAP_TERM_GRACE_MS to
+            // leave on its SIGTERM before it escalates.
+            val stoppedBeforeAdoption = synchronized(readinessLock) {
+                val stopped = isShuttingDown || generation != stopGeneration || !canStart()
+                if (!stopped) {
+                    // Stop must be able to withdraw routing while the adoption proof is in flight.
+                    serverRunId = owner
+                    gateway.selectBackend(recordedSocket, owner)
                 }
-                // Stop must be able to withdraw routing while the adoption proof is in flight.
-                serverRunId = owner
-                gateway.selectBackend(recordedSocket, owner)
+                stopped
             }
-            if (recordedServerIsServing(editorNote)) {
+            if (stoppedBeforeAdoption) {
+                reapRecordedEditorServer("a stop landed before adoption", editorNote, origin)
+                releaseOriginOfRefusedStart(gateway, listenersAtStart)
+                return false
+            }
+            if (recordedServerIsServing(editorNote, origin)) {
                 synchronized(readinessLock) {
                     if (isShuttingDown || generation != stopGeneration || !canStart()) {
                         gateway.withdrawBackend(owner)
-                        reapRecordedEditorServer("a stop landed while it was being adopted", editorNote)
-                        return false
+                    } else {
+                        adopted = true
+                        adoptedAnnouncedServer = recordedEditorNote().let {
+                            it == editorNote && it == announcedEditorNote
+                        }
+                        clearReadiness()
+                        serverProcess = null
+                        serverRunId = owner
+                        serverEditorNote = editorNote
+                        listenUnreported = false
+                        heapOverrideActive = false
+                        heapOverrideSuspendedNow = false
+                        startAdoptionWatch(editorNote)
+                        return true
                     }
-                    adopted = true
-                    adoptedAnnouncedServer = recordedEditorNote().let {
-                        it == editorNote && it == announcedEditorNote
-                    }
-                    clearReadiness()
-                    serverProcess = null
-                    serverRunId = owner
-                    serverEditorNote = editorNote
-                    listenUnreported = false
-                    heapOverrideActive = false
-                    heapOverrideSuspendedNow = false
-                    startAdoptionWatch(editorNote)
-                    return true
                 }
+                reapRecordedEditorServer("a stop landed while it was being adopted", editorNote, origin)
+                releaseOriginOfRefusedStart(gateway, listenersAtStart)
+                return false
             }
             gateway.withdrawBackend(owner)
             synchronized(readinessLock) {
                 if (serverRunId == owner) serverRunId = null
             }
-            reapRecordedEditorServer("the private backend could not be adopted", editorNote)
+            reapRecordedEditorServer("the private backend could not be adopted", editorNote, origin)
+            // A stop inside the adoption round trips also fails them; nothing is bound or spawned after it.
+            if (synchronized(readinessLock) { isShuttingDown || generation != stopGeneration || !canStart() }) {
+                releaseOriginOfRefusedStart(gateway, listenersAtStart)
+                return false
+            }
         } else if (recorded != null && recordedSocket != null && recorded.optInt("pid", 0) > 0 &&
             Files.notExists(File(procDir, recorded.optInt("pid").toString()).toPath(), LinkOption.NOFOLLOW_LINKS)) {
             // Only confirmed process absence permits cleanup without sending a signal.
             StorageManager.deleteFile(recordedSocket, context.filesDir.parentFile)
         }
+        // Not adopted: the adoption branch returned above when it adopted.
+        if (followedSurvivor) {
+            origin = rebindAfterUnadoptedSurvivor(gateway, home, origin)
+            if (origin == 0) return false
+        }
+        // A failed pid-note write leaves this owner only in memory. Retire it
+        // before the next spawn replaces the identity Stop would need.
+        if (editorNote == null) {
+            val previousRunId = synchronized(readinessLock) { serverRunId }
+            reapOwnedEditor(previousRunId, origin)
+        }
+        sweepOldRunSockets(backendSocket)
         unboundRefusalLogged = false
         // Below the adoption branch, which returned above: an adopted server holds
         // the token it started with in memory and must keep the file that names it.
         rotateConnectionToken()
-        Logger.i(tag, "Starting server on port $_port")
+        Logger.i(tag, "Starting server on port $origin")
 
         // Ensure TMPDIR is a usable directory: Android may clear cache between
         // launches.
@@ -650,7 +819,7 @@ class ProcessManager internal constructor(
 
         val nodePath = Environment.getNodePath(context)
         val serverScript = Environment.getServerScript(context)
-        val env = Environment.buildProcessEnvironment(context, _port)
+        val env = Environment.buildProcessEnvironment(context, origin)
 
         // The bootstrap receives the public origin and private backend transport separately.
         // It forwards extensions-dir, user-data-dir, server-data-dir and logsPath,
@@ -661,7 +830,7 @@ class ProcessManager internal constructor(
             "--max-old-space-size=$heapMb",
             serverScript,
             "--host=127.0.0.1",
-            "--port=$_port",
+            "--port=$origin",
             "--socket-path=${backendSocket.path}",
             "--extensions-dir=${Environment.getExtensionsDir(context)}",
             "--user-data-dir=${Environment.getUserDataDir(context)}",
@@ -677,23 +846,28 @@ class ProcessManager internal constructor(
                 redirectErrorStream(true)
                 directory(context.filesDir)
             }
+            if (synchronized(readinessLock) { isShuttingDown || generation != stopGeneration || !canStart() }) {
+                releaseOriginOfRefusedStart(gateway, listenersAtStart)
+                return false
+            }
             val spawned = processBuilder.start()
             try {
                 spawned.outputStream.close()
             } catch (failure: IOException) {
-                stopOwnedProcess(spawned, runId, rejected = true)
+                stopOwnedProcess(spawned, runId, origin)
                 throw failure
             }
             // A stop that landed while this was spawning has to take the process
-            // it could not see. [stopServer] runs on the main thread and reads
-            // `serverProcess`, which is still null everywhere above this line, so
+            // it could not see. [stopServer] runs on another thread (the stop thread
+            // of `NodeService.shutdown`, or the main one from `Service.onDestroy`) and
+            // reads `serverProcess`, which is still null everywhere above this line, so
             // a Stop pressed inside the few milliseconds `ProcessBuilder.start()`
             // takes destroys nothing and returns, and what it leaves behind is a
-            // Node process with no foreground service tracking it, no watchdog
-            // (this returns before either is started), and the editor port in its
-            // hand. The next cold start then either adopts it, which keeps the
-            // session and the working DNS proxy that survivor carries, or moves to
-            // another port and takes the workbench's IndexedDB with it.
+            // Node process with no foreground service tracking it and no watchdog
+            // (this returns before either is started), serving a private socket
+            // nothing routes to. The next cold start then finds it by its note and
+            // either adopts it, which keeps the session and the working DNS proxy
+            // that survivor carries, or reaps it.
             //
             // Read after the spawn rather than before it, because before it the
             // answer is meaningless: the window this closes opens at the spawn.
@@ -713,7 +887,8 @@ class ProcessManager internal constructor(
             }
             if (!accepted) {
                 Logger.i(tag, "A stop landed while the server was spawning; ending it again")
-                stopOwnedProcess(spawned, runId, rejected = true)
+                stopOwnedProcess(spawned, runId, origin)
+                releaseOriginOfRefusedStart(gateway, listenersAtStart)
                 return false
             }
             // The source is named, not only the number. A ceiling in a bug report
@@ -760,6 +935,7 @@ class ProcessManager internal constructor(
             // server: null", which names nothing and looks like a bug in this
             // line rather than a report about the one above it.
             serverLog.append("Failed to start server: ${e.javaClass.simpleName}: ${e.message}")
+            releaseOriginOfRefusedStart(gateway, listenersAtStart, "Failed to start server")
             false
         }
     }
@@ -854,7 +1030,7 @@ class ProcessManager internal constructor(
      * it reports the server lost, the restart adopts the same note again, and the
      * budget is spent on a loop. Neither question is sufficient alone.
      */
-    fun portHeldByOurEditorServer(capturedNote: String? = null): Boolean {
+    fun portHeldByOurEditorServer(capturedNote: String? = null, origin: Int = _port): Boolean {
         val note = File(Environment.getServerDir(context), EDITOR_PID_FILE)
         val recorded = try {
             if (!note.isFile) return false
@@ -868,8 +1044,8 @@ class ProcessManager internal constructor(
 
         val pid = recorded.optInt("pid", 0)
         val port = recorded.optInt("port", 0)
-        if (pid <= 0 || port != _port) {
-            Logger.i(tag, "Editor server note does not describe port $_port; not adopting")
+        if (pid <= 0 || port != origin) {
+            Logger.i(tag, "Editor server note does not describe port $origin; not adopting")
             return false
         }
 
@@ -883,7 +1059,7 @@ class ProcessManager internal constructor(
             null
         }
         if (cmdline == null) {
-            Logger.i(tag, "Editor server $pid is gone; not adopting port $_port")
+            Logger.i(tag, "Editor server $pid is gone; not adopting port $origin")
             return false
         }
 
@@ -891,7 +1067,7 @@ class ProcessManager internal constructor(
         // bytes is enough and avoids caring how many arguments there are.
         val isOurServer = cmdline.contains(EDITOR_ENTRY_POINT)
         if (!isOurServer) {
-            Logger.w(tag, "Pid $pid is no longer an editor server; not adopting port $_port")
+            Logger.w(tag, "Pid $pid is no longer an editor server; not adopting port $origin")
         }
         return isOurServer
     }
@@ -918,7 +1094,9 @@ class ProcessManager internal constructor(
      *    one of our terminals or a language server does not match [EDITOR_ENTRY_POINT] and
      *    is left alone. The window between that read and the signal is what cannot be
      *    closed from userspace; it is microseconds wide and needs a recycle landing inside
-     *    it onto another editor server of ours.
+     *    it onto another editor server of ours. The signal is a SIGTERM, and the SIGKILL
+     *    that may follow it is preceded by the same read and a read of the run's id in its
+     *    environment: see [endEditorProcess].
      *  - **The note is consumed either way**, so a pid this declines to kill is not
      *    reconsidered on the next call.
      *
@@ -928,7 +1106,7 @@ class ProcessManager internal constructor(
      * @return whether a process was signalled. False covers no note, a note for another
      *   port, a pid already gone, and a pid that is no longer an editor server.
      */
-    internal fun reapRecordedEditorServer(reason: String, capturedNote: String? = null): Boolean {
+    internal fun reapRecordedEditorServer(reason: String, capturedNote: String? = null, origin: Int = _port): Boolean {
         val note = File(Environment.getServerDir(context), EDITOR_PID_FILE)
         val recorded = try {
             if (!note.isFile) return false
@@ -941,7 +1119,7 @@ class ProcessManager internal constructor(
         }
         val pid = recorded.optInt("pid", 0)
         val port = recorded.optInt("port", 0)
-        if (pid <= 0 || port != _port) return false
+        if (pid <= 0 || port != origin) return false
         if (capturedNote != null) {
             val owner = recorded.optString("runId", "")
             val environment = try {
@@ -975,11 +1153,11 @@ class ProcessManager internal constructor(
             return false
         }
         return try {
-            killRecordedProcess(pid)
+            endEditorProcess(pid, recorded.optString("runId", ""))
             recordedBackendSocket(recorded)?.let { socket ->
                 StorageManager.deleteFile(socket, context.filesDir.parentFile)
             }
-            Logger.i(tag, "Ended the editor backend $pid for port $_port ($reason)")
+            Logger.i(tag, "Ended the editor backend $pid for port $origin ($reason)")
             true
         } catch (e: Exception) {
             Logger.w(tag, "Could not end the editor server $pid: ${e.message}")
@@ -988,10 +1166,10 @@ class ProcessManager internal constructor(
     }
 
     /** Wait briefly for a terminated legacy TCP backend to release the remembered origin. */
-    private fun portFreedByReap(): Boolean {
+    private fun portFreedByReap(origin: Int = _port): Boolean {
         var waited = 0L
         while (true) {
-            if (PortFinder.isPortAvailable(_port)) return true
+            if (PortFinder.isPortAvailable(origin)) return true
             if (waited >= REAP_PORT_RELEASE_GRACE_MS) return false
             try {
                 Thread.sleep(REAP_PORT_POLL_MS)
@@ -1017,7 +1195,7 @@ class ProcessManager internal constructor(
      * and a live recorded process alone do not establish ownership of a socket.
      * Older servers without the proof route decline adoption and are restarted.
      */
-    private fun recordedServerIsServing(editorNote: String): Boolean {
+    private fun recordedServerIsServing(editorNote: String, origin: Int = _port): Boolean {
         // Answered first, because a build that cannot say what it is cannot
         // recognise itself on a port either. That is the fail-closed direction:
         // adoption is an optimisation, and declining it costs a spawn.
@@ -1026,16 +1204,16 @@ class ProcessManager internal constructor(
             Logger.w(
                 tag,
                 "The packaged server records no commit, so nothing answering on port " +
-                    "$_port can be identified as this build; spawning rather than adopting",
+                    "$origin can be identified as this build; spawning rather than adopting",
             )
             return false
         }
 
-        val served = probeVersion()
+        val served = probeVersion(origin)
         if (served == null) {
             Logger.w(
                 tag,
-                "An editor server of ours is recorded on port $_port but nothing is " +
+                "An editor server of ours is recorded on port $origin but nothing is " +
                     "answering there; spawning rather than adopting it",
             )
             return false
@@ -1043,12 +1221,12 @@ class ProcessManager internal constructor(
         if (served != expected) {
             Logger.w(
                 tag,
-                "Port $_port is held by something reporting \"$served\" rather than this " +
+                "Port $origin is held by something reporting \"$served\" rather than this " +
                     "build's $expected; spawning rather than adopting it",
             )
             return false
         }
-        return provesRecordedRun(editorNote)
+        return provesRecordedRun(editorNote, origin)
     }
 
     /**
@@ -1108,9 +1286,10 @@ class ProcessManager internal constructor(
      * Both headers and body share one monotonic deadline. A stranger holding the
      * port cannot extend a startup poll by sending a little before each timeout.
      */
-    private fun probeVersion(): String? = probeBody("/version")?.trim()
+    private fun probeVersion(origin: Int = _port): String? = probeBody("/version", origin)?.trim()
 
-    private fun probeBody(path: String): String? {
+    private fun probeBody(path: String, origin: Int = _port): String? {
+        if (origin <= 0) return null
         return try {
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PROBE_TIMEOUT_MS)
             fun remainingMillis(): Int {
@@ -1119,10 +1298,10 @@ class ProcessManager internal constructor(
                 return ((remaining + 999_999) / 1_000_000).toInt()
             }
             Socket().use { socket ->
-                socket.connect(InetSocketAddress("127.0.0.1", _port), remainingMillis())
+                socket.connect(InetSocketAddress("127.0.0.1", origin), remainingMillis())
                 // HTTP/1.0 asks Node for a close-delimited response, avoiding chunk framing.
                 socket.getOutputStream().write(
-                    "GET $path HTTP/1.0\r\nHost: 127.0.0.1:$_port\r\nConnection: close\r\n\r\n"
+                    "GET $path HTTP/1.0\r\nHost: 127.0.0.1:$origin\r\nConnection: close\r\n\r\n"
                         .toByteArray(Charsets.US_ASCII),
                 )
                 val input = socket.getInputStream()
@@ -1175,17 +1354,17 @@ class ProcessManager internal constructor(
         return String(buffer, 0, filled)
     }
 
-    private fun provesRecordedRun(editorNote: String): Boolean = try {
-        provesRun(JSONObject(editorNote).optString("runId", ""))
+    private fun provesRecordedRun(editorNote: String, origin: Int = _port): Boolean = try {
+        provesRun(JSONObject(editorNote).optString("runId", ""), origin)
     } catch (_: Exception) {
         false
     }
 
-    private fun provesRun(runId: String): Boolean {
+    private fun provesRun(runId: String, origin: Int = _port): Boolean {
         return try {
             if (runId.length !in 1..128) false else {
                 val challenge = UUID.randomUUID().toString().replace("-", "")
-                val actual = probeBody("/vscodroid-server-proof/$challenge")?.trim() ?: return false
+                val actual = probeBody("/vscodroid-server-proof/$challenge", origin)?.trim() ?: return false
                 val mac = Mac.getInstance("HmacSHA256")
                 mac.init(SecretKeySpec(runId.toByteArray(Charsets.US_ASCII), "HmacSHA256"))
                 val expected = mac.doFinal(challenge.toByteArray(Charsets.US_ASCII))
@@ -1205,19 +1384,28 @@ class ProcessManager internal constructor(
      * nothing restarts the server behind this call. It was the one thing a
      * second, older copy of this documentation said that this one did not.
      *
-     * The wait is short because it is paid on whichever thread calls this, and
-     * the Stop action on the notification calls it from Service.onDestroy --
-     * the main thread. A five-second wait there does not trip the service ANR
-     * timeout, which is far longer, but the main thread is shared: any input
-     * dispatched behind it waits too, and that timeout is five seconds. The
-     * freeze users reported is input starving, not the service stalling.
+     * The wait is short because it is paid on whichever thread calls this. The
+     * Stop action on the notification runs it on a thread of its own
+     * (`NodeService.shutdown`), so the screen keeps answering while it waits.
+     * `Service.onDestroy` runs it on the main thread. There it is usually the
+     * second stop of a server the first already ended, and costs a log line; when
+     * the system destroys the service without a Stop it is the whole stop, and
+     * input dispatched behind it waits, against a timeout of five seconds.
      *
-     * It is not moved to a background thread, and that is deliberate. Android
-     * will not kill the process while a lifecycle callback is running, so
-     * waiting here is what keeps [killBootstrap] reachable. Hand the
-     * wait to another thread and a process killed the moment onDestroy returns
-     * leaves Node reparented to init and still running -- trading a freeze for
-     * an orphan, which is worse and much harder to notice.
+     * Off the main thread, what keeps [killBootstrap] and the reap below
+     * reachable is the notification card. `NodeService.shutdown` keeps the
+     * service in the foreground until this has returned, and only then takes the
+     * card down and stops the service (`stopEnded`), so the system does not cache
+     * and freeze the process, or kill it, with the stop half done and Node
+     * reparented to init. One stop runs without that protection: Stop on the card
+     * the terminal state leaves (`stopServingRecoverably`), which is detached, and
+     * a Stop never promotes the service (`startCommand`). Little is left to end
+     * there, because the last server has already died: at most an editor server
+     * its bootstrap left behind, which the reap finds by the run identity this
+     * instance still holds. A Stop that had to start a new process for the
+     * service, the old one reclaimed, holds no such identity and ends nothing; an
+     * editor that outlived the reclaimed process is met by its note at the next
+     * start, which adopts or reaps it.
      *
      * A second is enough because it is not the real mechanism: server.js
      * forwards SIGTERM to the editor server it forked (its own SIGTERM handler),
@@ -1241,12 +1429,20 @@ class ProcessManager internal constructor(
      * A bootstrap already dead before Stop also needs the backstop: its wait can
      * succeed while its editor child is still alive.
      */
-    fun stopServer() {
+    /**
+     * Withdraws gateway routing and in-memory server ownership immediately so incoming
+     * connections receive HTTP 503 instead of a 0-byte EOF, while keeping the public origin
+     * bound so an in-place retry keeps the workbench's IndexedDB origin. Returns a blocking
+     * cleanup action to reap any lingering bootstrap or surviving editor off the calling
+     * thread, or null when nothing remains to reap.
+     */
+    fun withdrawForTerminalState(): (() -> Unit)? {
         val stoppingProcess: Process?
         val stoppingRunId: String?
         val stoppingWatchdog: Thread?
         val stoppingAdopted: Boolean
         val stoppingEditorNote: String?
+        val stoppingPort: Int
         synchronized(readinessLock) {
             stopGeneration++
             isShuttingDown = true
@@ -1256,6 +1452,57 @@ class ProcessManager internal constructor(
             stoppingWatchdog = watchdogThread
             stoppingAdopted = adopted
             stoppingEditorNote = serverEditorNote
+            stoppingPort = _port
+            serverProcess = null
+            serverRunId = null
+            watchdogThread = null
+            adopted = false
+            heapOverrideActive = false
+            heapOverrideSuspendedNow = false
+            clearReadiness()
+        }
+        stoppingWatchdog?.interrupt()
+        if (stoppingProcess == null && !stoppingAdopted && stoppingRunId == null) return null
+        return {
+            synchronized(startLock) {
+                // If Retry started before this cleanup ran and adopted the same run, leave it alone.
+                val adoptedByReplacement = stoppingRunId != null && synchronized(readinessLock) {
+                    adopted && serverRunId == stoppingRunId
+                }
+                if (adoptedByReplacement) return@synchronized
+                if (stoppingAdopted) {
+                    val reaped = stoppingEditorNote != null &&
+                        reapRecordedEditorServer("server entered terminal state", stoppingEditorNote, stoppingPort)
+                    if (!reaped) {
+                        reapOwnedEditor(stoppingRunId, stoppingPort)
+                    }
+                }
+                if (stoppingProcess != null) {
+                    stopOwnedProcess(stoppingProcess, stoppingRunId, stoppingPort)
+                } else if (!stoppingAdopted && stoppingRunId != null) {
+                    reapOwnedEditor(stoppingRunId, stoppingPort)
+                }
+            }
+        }
+    }
+
+    fun stopServer() {
+        val stoppingProcess: Process?
+        val stoppingRunId: String?
+        val stoppingWatchdog: Thread?
+        val stoppingAdopted: Boolean
+        val stoppingEditorNote: String?
+        val stoppingPort: Int
+        synchronized(readinessLock) {
+            stopGeneration++
+            isShuttingDown = true
+            stoppingProcess = serverProcess
+            stoppingRunId = serverRunId
+            stoppingRunId?.let { editorGateway.withdrawBackend(it) }
+            stoppingWatchdog = watchdogThread
+            stoppingAdopted = adopted
+            stoppingEditorNote = serverEditorNote
+            stoppingPort = _port
             adopted = false
             heapOverrideActive = false
             heapOverrideSuspendedNow = false
@@ -1281,17 +1528,19 @@ class ProcessManager internal constructor(
             // away: a note that has been consumed, a pid already recycled, or a kill the
             // kernel refuses all land here, and a silent return would leave the caller
             // believing the stop succeeded.
-            if (stoppingEditorNote == null || !reapRecordedEditorServer("service stopping", stoppingEditorNote)) {
+            if (stoppingEditorNote == null ||
+                !reapRecordedEditorServer("service stopping", stoppingEditorNote, stoppingPort)
+            ) {
                 Logger.w(
                     tag,
-                    "The server on port $_port was adopted, not started here, and could " +
+                    "The server on port $stoppingPort was adopted, not started here, and could " +
                         "not be ended from its recorded pid. It keeps running until the " +
                         "system reclaims it.",
                 )
             }
         }
         Logger.i(tag, "Stopping server...")
-        stoppingProcess?.let { stopOwnedProcess(it, stoppingRunId, rejected = false) }
+        stoppingProcess?.let { stopOwnedProcess(it, stoppingRunId, stoppingPort) }
         synchronized(readinessLock) {
             if (serverProcess === stoppingProcess && serverRunId == stoppingRunId) {
                 serverProcess = null
@@ -1302,14 +1551,11 @@ class ProcessManager internal constructor(
         stoppingWatchdog?.interrupt()
     }
 
-    private fun stopOwnedProcess(process: Process, runId: String?, rejected: Boolean) {
-        val wasAlive = process.isAlive
-        var bootstrapExited = false
+    private fun stopOwnedProcess(process: Process, runId: String?, origin: Int = _port) {
         try {
             process.destroy()
             val exited = process.waitFor(GRACEFUL_STOP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             if (exited) {
-                bootstrapExited = true
                 Logger.i(tag, "Server stopped with exit code ${process.exitValue()}")
             } else {
                 Logger.w(tag, "Graceful shutdown timed out, force killing")
@@ -1319,20 +1565,22 @@ class ProcessManager internal constructor(
             Logger.w(tag, "Shutdown failed, force killing", e)
             killBootstrap(process)
         }
-        // A signal can arrive after the fork but before the note or shutdown handler exists.
-        val noteMatchesRun = recordedEditorNote()?.let {
-            runCatching { JSONObject(it).optString("runId", "") == runId }.getOrDefault(false)
-        } == true
-        if (rejected || !wasAlive || !bootstrapExited || !noteMatchesRun) reapOwnedEditor(runId)
+        // Whatever the bootstrap did. One that answered the signal removed its note when
+        // its child exited, and the reap finds nothing. One that left before its handler
+        // ran (dead before Stop, or killed by the signal it had no handler for yet) left
+        // the note and the child, and the reap ends that child by its run identity.
+        reapOwnedEditor(runId, origin)
     }
 
-    private fun reapOwnedEditor(runId: String?) {
+    private fun reapOwnedEditor(runId: String?, origin: Int = _port) {
         if (runId == null) return
         // The note may first appear while the bounded bootstrap wait is running.
         val capturedNote = recordedEditorNote()?.takeIf {
             runCatching { JSONObject(it).optString("runId", "") == runId }.getOrDefault(false)
         }
-        if (capturedNote != null && reapRecordedEditorServer("its bootstrap could not stop it", capturedNote)) return
+        if (capturedNote != null &&
+            reapRecordedEditorServer("its bootstrap could not stop it", capturedNote, origin)
+        ) return
         reapUnrecordedEditor(runId)
     }
 
@@ -1347,6 +1595,7 @@ class ProcessManager internal constructor(
 
     private fun reapUnrecordedEditor(runId: String) {
         try {
+            val owned = mutableListOf<Int>()
             val uid = context.applicationInfo.uid
             if (uid <= 0) return
             val node = File(Environment.getNodePath(context)).canonicalPath
@@ -1370,12 +1619,94 @@ class ProcessManager internal constructor(
                         arguments.drop(1).firstOrNull { !it.startsWith('-') }
                             ?.let { File(it).canonicalPath } != entry
                     ) continue
-                    killRecordedProcess(pid)
-                    Logger.i(tag, "Ended the owned editor $pid whose bootstrap left no usable note")
+                    owned += pid
                 }
+            }
+            // Ended after the scan, so the wait each one gets is not taken from the scan's limit,
+            // and each asked again whether it is this run's editor, since the scan.
+            for (pid in owned) {
+                if (!editorStillRuns(pid, runId)) continue
+                endEditorProcess(pid, runId)
+                editorBackendSocket(context, runId)?.let { socket ->
+                    StorageManager.deleteFile(socket, context.filesDir.parentFile)
+                }
+                Logger.i(tag, "Ended the owned editor $pid whose bootstrap left no usable note")
             }
         } catch (e: Exception) {
             Logger.w(tag, "Could not complete the owned editor check: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Ends the editor server [pid] of [runId] with SIGTERM, and with SIGKILL only when it is
+     * still that editor [REAP_TERM_GRACE_MS] later.
+     *
+     * The SIGTERM is for any handler in the editor server that has to run to end what the
+     * server started; a SIGKILL runs none. An editor with no such handler dies of the SIGTERM
+     * at once, and the wait costs one poll.
+     *
+     * The identity is read again before the SIGKILL, since the pid may have been freed while
+     * this waited: a process that is gone, a zombie (which has no command line) and a pid
+     * given to anything other than an editor stop naming [EDITOR_ENTRY_POINT], and a pid given
+     * to an editor of another run stops carrying [runId] in its environment. An interrupt is
+     * kept for the caller rather than cutting the wait short, which is bounded anyway.
+     */
+    private fun endEditorProcess(pid: Int, runId: String) {
+        terminateRecordedProcess(pid)
+        val started = nanoClock()
+        var interrupted = false
+        try {
+            while (editorStillRuns(pid, runId)) {
+                if (nanoClock() - started >= TimeUnit.MILLISECONDS.toNanos(REAP_TERM_GRACE_MS)) {
+                    killRecordedProcess(pid)
+                    return
+                }
+                try {
+                    Thread.sleep(REAP_TERM_POLL_MS)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun editorStillRuns(pid: Int, runId: String): Boolean {
+        val process = File(procDir, pid.toString())
+        return readProcFile(File(process, "cmdline"), 16384)?.contains(EDITOR_ENTRY_POINT) == true &&
+            readProcFile(File(process, "environ"), 131072)?.split('\u0000')
+                ?.contains("VSCODROID_SERVER_RUN_ID=$runId") == true
+    }
+
+    /**
+     * Sweeps stale `e-<hash>.sock` run sockets under [Context.filesDir] while keeping
+     * [currentBackendSocket] and any socket belonging to an `editor-server.pid` note whose
+     * recorded pid has not been confirmed absent (or whose note cannot be parsed).
+     */
+    internal fun sweepOldRunSockets(currentBackendSocket: File) {
+        val noteFile = File(Environment.getServerDir(context), EDITOR_PID_FILE)
+        val keptSocketName = if (noteFile.isFile) {
+            val recorded = runCatching { JSONObject(noteFile.readText()) }.getOrNull() ?: return
+            val pid = recorded.optInt("pid", 0)
+            val confirmedAbsent = pid > 0 &&
+                Files.notExists(File(procDir, pid.toString()).toPath(), LinkOption.NOFOLLOW_LINKS)
+            if (confirmedAbsent) {
+                null
+            } else {
+                (recordedBackendSocket(recorded)
+                    ?: editorBackendSocket(context, recorded.optString("runId", "")))?.name
+            }
+        } else {
+            null
+        }
+        val parentRoot = context.filesDir.parentFile
+        val entries = context.filesDir.listFiles() ?: return
+        for (entry in entries) {
+            val name = entry.name
+            if (!RUN_SOCKET_NAME_REGEX.matches(name)) continue
+            if (name == currentBackendSocket.name || name == keptSocketName) continue
+            StorageManager.deleteFile(entry, parentRoot)
         }
     }
 
@@ -1553,26 +1884,23 @@ class ProcessManager internal constructor(
 
     /** The pid of [process], or null where the runtime does not give it up. */
     private fun pidOf(process: Process): Long? {
-        return try {
-            // Prefer the public Java 9+ Process.pid() method when available.
-            val pidMethod = process.javaClass.methods.firstOrNull {
-                it.name == "pid" && it.parameterCount == 0
-            }
-            if (pidMethod != null) {
-                (pidMethod.invoke(process) as? Long)
-            } else {
-                // Fallback for runtimes that only expose an internal pid field.
-                // This is the branch Android takes up to API 36: its java.lang.Process
-                // has no pid() there. On a desktop JVM the method is found but
-                // belongs to the package-private ProcessImpl, so invoking it fails
-                // and this returns null; do not assert on it from a JVM unit test.
-                val pidField = process.javaClass.getDeclaredField("pid")
-                pidField.isAccessible = true
-                pidField.getInt(process).toLong()
-            }
-        } catch (e: Exception) {
-            null
-        }
+        // Invoke the public Process.pid() declared on java.lang.Process rather than on
+        // process.javaClass: real Process implementations (ProcessImpl / UNIXProcess) are
+        // package-private, so invoking the subclass method throws IllegalAccessException.
+        // Process.pid() is present on desktop JDK 9+ and Android API 37.2+.
+        val pidFromMethod = runCatching {
+            Process::class.java.getMethod("pid").invoke(process) as? Long
+        }.getOrNull()
+        if (pidFromMethod != null) return pidFromMethod
+
+        // Fallback for Android API 29 through 37.0 (where java.lang.Process has no pid()
+        // and UNIXProcess exposes an internal pid field) and Process subclasses whose
+        // default Process.pid() throws UnsupportedOperationException.
+        return runCatching {
+            val pidField = process.javaClass.getDeclaredField("pid")
+            pidField.isAccessible = true
+            (pidField.get(process) as? Number)?.toLong()
+        }.getOrNull()
     }
 
     /**
@@ -1929,8 +2257,8 @@ internal fun signalName(signum: Int): String = when (signum) {
 /**
  * How long a deliberate stop waits before killing the server outright.
  *
- * Short on purpose: this is paid on the caller's thread, and the notification's
- * Stop action calls it on the main thread. See [ProcessManager.stopServer].
+ * Short on purpose: this is paid on the caller's thread, which is the main
+ * thread when `Service.onDestroy` stops the server. See [ProcessManager.stopServer].
  */
 internal const val GRACEFUL_STOP_TIMEOUT_MS = 1_000L
 
@@ -1950,6 +2278,17 @@ internal const val REAP_SCAN_BUDGET_MS = 500L
 
 /** How often the port is asked inside that grace. */
 internal const val REAP_PORT_POLL_MS = 100L
+
+/**
+ * How long a reap waits for an editor server to leave on its SIGTERM before the SIGKILL.
+ *
+ * A handler in the editor server that ends what the server started takes a few milliseconds;
+ * this bounds what an editor whose event loop is stuck costs a stop.
+ */
+internal const val REAP_TERM_GRACE_MS = 300L
+
+/** How often the editor is looked for inside that grace. */
+internal const val REAP_TERM_POLL_MS = 20L
 
 /**
  * How long [ProcessManager.waitForReady] polls before giving up.
@@ -2028,6 +2367,8 @@ internal fun editorBackendSocket(context: Context, runId: String): File? {
         null
     }
 }
+
+private val RUN_SOCKET_NAME_REGEX = Regex("^e-[0-9a-f]{32}\\.sock$")
 
 
 
@@ -2328,10 +2669,10 @@ internal fun heapOverrideRaisesCeiling(
  * supplies the closer. Everything between, the ceiling included, then read as one
  * comment: the start summary said "derived from device RAM" while the settings
  * editor went on showing the number, and for a value the user had LOWERED the
- * fallback is the larger of the two. So [STRING_OR_COMMENT] walks strings and
+ * fallback is the larger of the two. So [commentsBlanked] walks strings and
  * comments together in one left-to-right pass and keeps the strings.
  *
- * A regex over the text rather than a parse, for the reason
+ * A scan over the text rather than a parse, for the reason
  * `FirstRunSetup.refreshManagedPaths` documents at length: parsing the document to
  * re-serialise it would strip the user's comments, escape every slash and turn
  * `["-i",]` into `["-i", null]`. This one only reads, so it does not even risk
@@ -2343,25 +2684,10 @@ internal fun heapOverrideRaisesCeiling(
  * to the derived value is the safe reading of one.
  */
 internal fun heapOverrideFromSettings(content: String): Int? =
-    HEAP_SETTING_PATTERN.find(
-        STRING_OR_COMMENT.replace(content) { if (it.value.startsWith("\"")) it.value else "" }
-    )?.groupValues?.get(1)?.toIntOrNull()
+    HEAP_SETTING_PATTERN.find(commentsBlanked(content))?.groupValues?.get(1)?.toIntOrNull()
 
 private val HEAP_SETTING_PATTERN =
     Regex("""(?m)^\s*"${Regex.escape(HEAP_SETTING_KEY)}"\s*:\s*(\d+)""")
-
-/**
- * A JSON string, a `//` comment, or a block comment, whichever starts first.
- *
- * Three arms and each one earns its place. The string arm leads so a delimiter
- * inside a value is text, which is the whole point. The `//` arm is not
- * decoration: a line comment is prose, an unbalanced quote in prose is ordinary,
- * and without an arm of its own that quote opens a "string" that runs to the next
- * quote in the file, takes the block opener after it inside, and hands a
- * commented-out ceiling straight back to the anchor. The block arm is
- * shortest-match, for the reason the reader's own documentation gives.
- */
-private val STRING_OR_COMMENT = Regex(""""(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/""")
 
 /**
  * Whether a user-chosen ceiling has spent its budget and must be ignored.

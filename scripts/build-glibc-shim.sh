@@ -31,14 +31,17 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
-OUT_DIR="${OUT_DIR:-$ROOT_DIR/android/app/src/main/assets/usr/lib}"
-WORK_DIR="${WORK_DIR:-$ROOT_DIR/.build/glibc-shim}"
+# Movable through names of this script's own, never a generic OUT_DIR or
+# WORK_DIR a shell may have exported for something else: this script writes
+# the shim and its stubs into OUT_DIR and deletes WORK_DIR/generated.
+OUT_DIR="${GLIBC_SHIM_OUT_DIR:-$ROOT_DIR/android/app/src/main/assets/usr/lib}"
+WORK_DIR="${GLIBC_SHIM_WORK_DIR:-$ROOT_DIR/.build/glibc-shim}"
 
 TARGET=aarch64-linux-android
 # The app's minSdk. The stubs the link and the forwarder check resolve against
 # are this level's, which is what makes a name Bionic gained later a build
 # failure here rather than a dlopen failure on the oldest supported device.
-API=30
+API=29
 
 # The names a glibc-linked binary carries in DT_NEEDED. Every stub finds its
 # targets through the shim's resolver, whichever Bionic library holds them, so
@@ -182,6 +185,27 @@ for lib in libglibc-shim.so "${STUBS[@]}"; do
     echo "  --- $lib ---"
     python3 "$SCRIPT_DIR/verify-android-elf.py" "$OUT_DIR/$lib" --lib-dir "$OUT_DIR"
 done
+
+# No relocation may name the environment without a version. A library here that
+# defines environ, __environ or _environ and stores into it does so through a
+# GOT entry the loader binds to Bionic's environ@LIBC, which is searched first:
+# libglibc-shim.so did exactly that, and wrote the environment the process was
+# started with over the live one at the first load of a glibc addon. The only
+# reference allowed is Bionic's own, which readelf prints as environ@LIBC; a
+# stub's export carries its GLIBC_2.17 version. Captured before it is searched,
+# so a readelf that fails stops the build instead of reading as clean.
+READELF="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf"
+for lib in libglibc-shim.so "${STUBS[@]}"; do
+    relocations="$("$READELF" -rW "$OUT_DIR/$lib")"
+    bare="$(grep -E '[[:space:]]_{0,2}environ([[:space:]]|$)' <<<"$relocations" || true)"
+    if [ -n "$bare" ]; then
+        echo "  ERROR: $lib relocates the environment by a bare name, which the" >&2
+        echo "         loader binds to Bionic's own environ:" >&2
+        echo "$bare" >&2
+        exit 1
+    fi
+done
+echo "  no library relocates environ, __environ or _environ by a bare name"
 
 # And the question the loop above cannot ask. Everything up to here verifies
 # intent -- the generator emitted what it decided to emit, the compiler built

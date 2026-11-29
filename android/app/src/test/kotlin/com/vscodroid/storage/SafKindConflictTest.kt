@@ -2,8 +2,10 @@ package com.vscodroid.storage
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeFalse
 import org.junit.jupiter.api.Test
 import java.io.File
+import java.nio.file.Files
 
 /**
  * A name the device holds as one kind of document and the mirror holds as the other.
@@ -33,6 +35,28 @@ class SafKindConflictTest : SafInitialSyncTestBase() {
 
         assertTrue(mirrorFile("foo").isDirectory)
         assertEquals("my only copy", setAsideCopies("foo").single().readText())
+    }
+
+    /**
+     * A name too long to take `.local-<time>` within the 255 bytes of a name is cut to fit. The
+     * whole name failed the rename, so the device's folder could not be made at every open.
+     */
+    @Test
+    fun `a file with a long name where the device holds a folder is kept beside it under its name cut to fit`() {
+        val name = "f".repeat(240)
+        mirrorFile(name).writeText("my only copy")
+        deviceTree(mapOf("root" to listOf(Child(name, isDirectory = true)), "doc:$name" to emptyList()))
+
+        sync()
+
+        assertTrue(mirrorFile(name).isDirectory, "the device folder never took its name")
+        val aside = mirror.listFiles()!!.single { it.isFile }
+        assertEquals("my only copy", aside.readText())
+        val stem = aside.name.substringBefore(SafSyncEngine.LOCAL_COPY_SUFFIX)
+        assertTrue(
+            stem.isNotEmpty() && name.startsWith(stem) && aside.name.toByteArray(Charsets.UTF_8).size <= 255,
+            "the file was not kept under its name cut to fit, then the suffix: ${aside.name}",
+        )
     }
 
     /**
@@ -128,6 +152,93 @@ class SafKindConflictTest : SafInitialSyncTestBase() {
         assertEquals(emptyList<Pair<String, String>>(), created, "an unchanged copy was put back on the device")
     }
 
+    /**
+     * A copy the record names without a digest cannot be shown to be the device's old bytes or the person's
+     * work. Where the device deletes such a file, the open keeps the copy inside the app and does not send it;
+     * where the device replaces it with a folder, the copy set aside beside the folder was sent to the device,
+     * whose owner had replaced the file. It is now kept the same way, and the person is told.
+     */
+    @Test
+    fun `a copy the record names without a digest is kept inside the app when the device replaces it with a folder`() {
+        deviceTree(mapOf("root" to listOf(Child("keep.txt", contents = "kept"), Child("foo", contents = "first draft"))))
+        sync()
+        created.clear()
+        record.writeText(record.readLines().joinToString("\n") {
+            if (it.startsWith("foo\t")) it.substringBeforeLast('\t') else it
+        })
+        deviceTree(
+            mapOf(
+                "root" to listOf(Child("keep.txt", contents = "kept"), Child("foo", isDirectory = true)),
+                "doc:foo" to emptyList(),
+            ),
+        )
+
+        sync()
+
+        assertTrue(mirrorFile("foo").isDirectory, "the device folder never took its name")
+        assertEquals("first draft", setAsideCopies("foo").single().readText(), "the copy was not kept beside the folder")
+        assertEquals(emptyList<String>(), created.map { it.second }, "a copy nothing proves is work was sent to the device")
+        assertEquals(listOf(1 to setAsideCopies("foo").single().name), keptInApp, "the copy kept inside the app was not told of by name")
+        assertEquals(emptyList<Int>(), didNotReach, "the copy kept inside the app was told of as one the device refused")
+
+        sync()
+
+        assertEquals(emptyList<String>(), created.map { it.second }, "the next open sent the kept copy")
+        assertEquals(emptyList<Pair<Int, String>>(), keptInApp, "the next open told of the same copy again")
+        assertEquals("first draft", setAsideCopies("foo").single().readText())
+    }
+
+    /**
+     * The same copy is told of once. It was also told of as an app edit kept beside its file, which reads as work on its
+     * way to the device, while the notice for files kept inside the app says it stays there.
+     */
+    @Test
+    fun `a copy kept inside the app beside the folder that replaced it is told of once`() {
+        deviceTree(mapOf("root" to listOf(Child("keep.txt", contents = "kept"), Child("foo", contents = "first draft"))))
+        sync()
+        record.writeText(record.readLines().joinToString("\n") {
+            if (it.startsWith("foo\t")) it.substringBeforeLast('\t') else it
+        })
+        deviceTree(
+            mapOf(
+                "root" to listOf(Child("keep.txt", contents = "kept"), Child("foo", isDirectory = true)),
+                "doc:foo" to emptyList(),
+            ),
+        )
+
+        sync()
+
+        val aside = setAsideCopies("foo").single().name
+        assertEquals(listOf(1 to aside), keptInApp, "the copy kept inside the app was not told of by name")
+        assertEquals(emptyList<String>(), localCopies, "the copy kept inside the app was also told of as an app edit kept beside its file")
+        assertEquals(1, record.readLines().count { it.startsWith(aside + "\t") }, "the copy kept inside the app has more than one row")
+    }
+
+    /** The same over a record an earlier build wrote, which the open sorts: still one row and one notice. */
+    @Test
+    fun `a copy kept inside the app beside the folder that replaced it over an earlier build's record is told of once`() {
+        deviceTree(mapOf("root" to listOf(Child("keep.txt", contents = "kept"), Child("foo", contents = "first draft"))))
+        sync()
+        record.writeText(record.readLines().joinToString("\n") {
+            if (it.startsWith("foo\t")) it.substringBeforeLast('\t') else it
+        })
+        recordLeftByEarlierBuild()
+        deviceTree(
+            mapOf(
+                "root" to listOf(Child("keep.txt", contents = "kept"), Child("foo", isDirectory = true)),
+                "doc:foo" to emptyList(),
+            ),
+        )
+
+        sync()
+
+        val aside = setAsideCopies("foo").single().name
+        assertEquals(listOf(1 to aside), keptInApp, "the copy kept inside the app was not told of by name")
+        assertEquals(emptyList<String>(), localCopies, "the copy kept inside the app was also told of as an app edit kept beside its file")
+        assertEquals(1, record.readLines().count { it.startsWith(aside + "\t") }, "the copy kept inside the app has more than one row")
+        assertEquals(emptyList<String>(), created.map { it.second }, "a copy nothing proves is work was sent to the device")
+    }
+
     @Test
     fun `a folder made where the device holds a file gives way and is kept beside it`() {
         openedBefore()
@@ -192,5 +303,36 @@ class SafKindConflictTest : SafInitialSyncTestBase() {
             emptySet<String>(), SafSyncEngine(context).uploadsInFlight(),
             "a record still names a path under the folder that moved away",
         )
+    }
+
+    /**
+     * A copy that cannot be read shows neither that it is the copy the device replaced nor an edit of the
+     * person's. It is left where it is: set aside as work it would be sent back to a device whose owner
+     * replaced the file with a folder, which the vouched case above exists to prevent.
+     */
+    @Test
+    fun `a recorded copy that cannot be read is left where it is and is not put back on the device`() {
+        deviceTree(mapOf("root" to listOf(Child("keep.txt", contents = "kept"), Child("foo", contents = "first draft"))))
+        sync()
+        created.clear()
+        val copy = mirrorFile("foo")
+        copy.setReadable(false)
+        try {
+            assumeFalse(Files.isReadable(copy.toPath()), "This account bypasses file read permissions")
+            deviceTree(
+                mapOf(
+                    "root" to listOf(Child("keep.txt", contents = "kept"), Child("foo", isDirectory = true)),
+                    "doc:foo" to emptyList(),
+                ),
+            )
+
+            sync()
+
+            assertTrue(copy.isFile, "the copy was moved although it could not be read")
+            assertEquals(emptyList<String>(), setAsideCopies("foo").map { it.name })
+            assertEquals(emptyList<String>(), created.map { it.second }, "the copy was put back on the device")
+        } finally {
+            copy.setReadable(true)
+        }
     }
 }
