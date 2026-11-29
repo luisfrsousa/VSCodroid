@@ -1086,6 +1086,8 @@ class MainActivity : AppCompatActivity(), BlockingNoticeHost {
      * prompt on every launch would punish declining it.
      */
     private fun requestAllFilesAccessOnce() {
+        // Android 10 has no such switch: its legacy storage model needs none.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         if (android.os.Environment.isExternalStorageManager()) return
         if (workspacePrefs.getBoolean(ALL_FILES_ACCESS_ASKED, false)) return
         workspacePrefs.edit { putBoolean(ALL_FILES_ACCESS_ASKED, true) }
