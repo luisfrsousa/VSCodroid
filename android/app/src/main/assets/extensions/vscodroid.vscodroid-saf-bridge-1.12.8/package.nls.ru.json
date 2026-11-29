@@ -15,5 +15,7 @@
   "command.about": "VSCodroid: О приложении",
   "command.copyBugReport": "VSCodroid: Скопировать отчёт об ошибке",
   "command.runFile": "VSCodroid: Запустить файл",
-  "viewsWelcome.explorer.deviceFolder": "Чтобы работать с папкой в памяти устройства, например с папкой внутри Documents или Download, откройте её с устройства, чтобы были видны и файлы, которые сохранили в ней другие приложения.\n[Открыть папку с устройства](command:vscodroid.openFolderFromDevice)"
+  "viewsWelcome.explorer.deviceFolder": "Чтобы работать с папкой в памяти устройства, например с папкой внутри Documents или Download, откройте её с устройства, чтобы были видны и файлы, которые сохранили в ней другие приложения.\n[Открыть папку с устройства](command:vscodroid.openFolderFromDevice)",
+  "command.phantomRestrictionState": "VSCodroid: Состояние ограничения фантомных процессов",
+  "command.openDeveloperOptions": "VSCodroid: Открыть раздел «Для разработчиков»"
 }

@@ -73,6 +73,14 @@
         "command": "vscodroid.runFile",
         "title": "%command.runFile%",
         "icon": "$(play)"
+      },
+      {
+        "command": "vscodroid.phantomRestrictionState",
+        "title": "%command.phantomRestrictionState%"
+      },
+      {
+        "command": "vscodroid.openDeveloperOptions",
+        "title": "%command.openDeveloperOptions%"
       }
     ],
     "menus": {
@@ -87,6 +95,14 @@
         {
           "command": "vscodroid.runFile",
           "when": "resourceLangId =~ /^(javascript|typescript|ruby|java|c|cpp|shellscript)$/ && resourceExtname =~ /^\\.(js|mjs|cjs|ts|mts|cts|rb|java|c|cc|cpp|cxx|c\\+\\+|sh|bash)$/ && resourceScheme =~ /^(file|vscode-remote)$/ && !isInDiffEditor && shellExecutionSupported"
+        },
+        {
+          "command": "vscodroid.phantomRestrictionState",
+          "when": "false"
+        },
+        {
+          "command": "vscodroid.openDeveloperOptions",
+          "when": "false"
         }
       ],
       "statusBar/remoteIndicator": [
