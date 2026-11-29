@@ -225,10 +225,16 @@ async function explainAllFilesAccess() {
 /**
  * Lets the user pick the folder every clone goes into: a volume, then a folder
  * on it, created when missing. It becomes `git.defaultCloneDirectory`, which
- * Git: Clone, the GitHub clone list and Clone from GitLab all start in, and is
- * marked safe for git, because files on shared storage are owned by the media
- * provider rather than by the app and git refuses such a repository as
- * "dubious ownership" otherwise.
+ * Git: Clone, the GitHub clone list and Clone from GitLab all start in.
+ *
+ * The folder is deliberately NOT marked safe for git as a whole. Files on
+ * shared storage are owned by the media provider, so git calls every
+ * repository there "dubious ownership", and that check is the only thing
+ * stopping a repository another app planted (with a `.git/config` that names
+ * an fsmonitor or hooks program) from running code the moment the editor
+ * opens it. Clone from GitLab trusts the one repository it just cloned; any
+ * other is left to the git extension's own "unsafe repository" prompt, so the
+ * user decides.
  */
 async function chooseRepoFolder() {
     if (!hasAllFilesAccess()) {
@@ -277,16 +283,72 @@ async function chooseRepoFolder() {
         return undefined;
     }
     await vscode.workspace.getConfiguration('git').update('defaultCloneDirectory', dir, vscode.ConfigurationTarget.Global);
-    const api = await getGitApi();
-    if (api) {
-        const safe = `${dir}/*`;
-        const existing = (await runGit(api, ['config', '--global', '--get-all', 'safe.directory'])) || '';
-        if (!existing.split('\n').includes(safe)) {
-            await runGit(api, ['config', '--global', '--add', 'safe.directory', safe]);
-        }
-    }
     vscode.window.showInformationMessage(vscode.l10n.t('New clones will be saved in {0}.', dir));
     return dir;
+}
+
+/** globalState key: repositories trusted ahead of a clone, still to be checked. */
+const PENDING_TRUST_KEY = 'pendingTrust';
+/** How long a trusted path may wait for its clone before the trust is withdrawn. */
+const PENDING_TRUST_MS = 30 * 60 * 1000;
+
+function clonePath(parent, url) {
+    const name = decodeURIComponent(url.replace(/\/+$/, '').split('/').pop() || '').replace(/\.git$/, '');
+    if (!parent || !name || name === '.' || name === '..' || name.includes('/')) return null;
+    return path.join(parent, name);
+}
+
+async function safeDirectories(api) {
+    return ((await runGit(api, ['config', '--global', '--get-all', 'safe.directory'])) || '').split('\n');
+}
+
+/**
+ * Marks the one repository Clone from GitLab is about to create as safe for
+ * git, by its exact path, and only when nothing is there yet: a folder that
+ * already exists was not made by this clone. It is done before the clone
+ * because the git extension may open the new repository in this window, which
+ * restarts this extension before anything after the clone could run. The
+ * trust is checked by verifyPendingTrust. See chooseRepoFolder for why the
+ * folder above it is never trusted as a whole.
+ */
+async function trustBeforeClone(parent, url) {
+    const repo = clonePath(parent, url);
+    if (!repo || fs.existsSync(repo)) return;
+    const api = await getGitApi();
+    if (!api) return;
+    if (!(await safeDirectories(api)).includes(repo)) {
+        await runGit(api, ['config', '--global', '--add', 'safe.directory', repo]);
+    }
+    const pending = context.globalState.get(PENDING_TRUST_KEY, []).filter((p) => p.repo !== repo);
+    await context.globalState.update(PENDING_TRUST_KEY, [...pending, { repo, url, at: Date.now() }]);
+}
+
+/**
+ * Keeps a trust given before a clone only for the repository that clone made:
+ * its origin must be the address cloned. Reading a repository's config runs
+ * none of its programs, so this is safe on one that is not ours. A clone that
+ * never arrived loses its trust after a while; any other mismatch loses it now.
+ */
+async function verifyPendingTrust() {
+    const pending = context.globalState.get(PENDING_TRUST_KEY, []);
+    if (pending.length === 0) return;
+    const api = await getGitApi();
+    if (!api) return;
+    const keep = [];
+    for (const entry of pending) {
+        const hasRepo = fs.existsSync(path.join(entry.repo, '.git'));
+        if (!hasRepo && Date.now() - entry.at < PENDING_TRUST_MS) {
+            keep.push(entry);
+            continue;
+        }
+        const origin = hasRepo
+            ? await runGit(api, ['config', '--file', path.join(entry.repo, '.git', 'config'), '--get', 'remote.origin.url'])
+            : null;
+        if (origin !== entry.url) {
+            await runGit(api, ['config', '--global', '--fixed-value', '--unset-all', 'safe.directory', entry.repo]);
+        }
+    }
+    await context.globalState.update(PENDING_TRUST_KEY, keep);
 }
 
 /**
@@ -455,7 +517,12 @@ async function cloneFromGitLab() {
     );
     if (!picked) return;
     const folder = await ensureRepoFolder();
-    await vscode.commands.executeCommand('git.clone', picked.url, folder);
+    await trustBeforeClone(folder, picked.url).catch(() => undefined);
+    try {
+        await vscode.commands.executeCommand('git.clone', picked.url, folder);
+    } finally {
+        await verifyPendingTrust().catch(() => undefined);
+    }
 }
 
 async function signOut() {
@@ -493,6 +560,7 @@ async function activate(extensionContext) {
         // filesystem, before it warns that shared storage hides files.
         vscode.commands.registerCommand('vscodroid.gitAccounts.hasAllFilesAccess', hasAllFilesAccess),
     );
+    verifyPendingTrust().catch(() => undefined);
     askRepoFolderOnce().catch(() => undefined);
     const api = await getGitApi().catch(() => undefined);
     if (api) context.subscriptions.push(api.registerCredentialsProvider(credentialsProvider));
