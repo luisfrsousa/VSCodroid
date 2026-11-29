@@ -759,6 +759,25 @@ cat ~/.ssh/id_ed25519.pub
 
 Paste it into your GitHub, GitLab, or Bitbucket account under Settings > SSH Keys.
 
+### Signing In to GitHub or GitLab (No Terminal)
+
+For `https` remotes you can skip SSH keys and tokens typed at prompts. Open the Command Palette
+(**Ctrl+Shift+P**) and run one of these:
+
+- **VSCodroid: Sign in to GitHub** uses the editor's GitHub sign-in in the browser, the same one
+  GitHub Copilot Chat uses.
+- **VSCodroid: Sign in to GitLab** asks for the server (`gitlab.com` or your own) and a personal
+  access token with the `api`, `read_repository` and `write_repository` scopes. **Create a token**
+  opens the token page with those scopes already ticked.
+- **VSCodroid: Clone from GitLab** lists your GitLab projects and clones the one you pick.
+  For GitHub, **Git: Clone** already offers your repositories once you are signed in.
+- **VSCodroid: Sign out of a Git account** removes a GitLab token. GitHub is signed out from the
+  Accounts menu, because the editor shares that session with Copilot Chat.
+
+Push, pull, fetch and clone then use the account, from Source Control and from `git` in the
+integrated terminal alike. If Git has no commit name and email yet, signing in offers to set them from
+the account.
+
 ### Configuring Git
 
 Set your identity before making commits:

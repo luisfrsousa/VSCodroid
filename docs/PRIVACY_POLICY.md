@@ -1,7 +1,7 @@
 # VSCodroid Privacy Policy
 
 **Effective Date: February 13, 2026**
-**Last Updated: November 22, 2026**
+**Last Updated: November 29, 2026**
 
 ## Summary
 
@@ -98,6 +98,15 @@ Before you have signed in, the engine already does one thing that was measured: 
 ### Git Operations (User-Initiated)
 
 When you push, pull, clone or fetch, the bundled Git client reaches the remote you configured: GitHub, GitLab, a self-hosted server, whatever you named. The connection goes through a proxy that runs inside the app, on your device, at `127.0.0.1`. It exists because some bundled programs cannot look up a hostname on Android by themselves, so the lookup happens there instead. For an `https` remote it opens a tunnel and passes the encrypted bytes through without reading them; nothing leaves your device except the connection to the remote you named. VSCodroid adds no destination of its own and keeps no record of where you push.
+
+### Git Accounts (This Personal Build, User-Initiated)
+
+The bundled Git Accounts extension answers Git's username and password questions for the accounts you sign in to through it, so an `https` push, pull or clone does not stop at a prompt.
+
+- **GitHub** uses the editor's own GitHub sign-in described above, asking for the `repo` and `workflow` scopes. Right after you sign in, the extension asks `api.github.com` for your account's name and email address, only to offer them as Git's commit identity when Git has none; it changes nothing unless you accept.
+- **GitLab** uses a personal access token you create on your GitLab server and paste in. The extension checks the token, and lists your projects when you choose **Clone from GitLab**, by calling that server's API (`gitlab.com` or the address you typed). The token is kept in the editor's secret storage in the app's private storage, and **Sign out of a Git account** deletes it.
+
+Nothing goes anywhere else, and nothing is sent until you run one of the extension's commands or Git asks it for a password.
 
 ### Toolchain Downloads (User-Initiated)
 

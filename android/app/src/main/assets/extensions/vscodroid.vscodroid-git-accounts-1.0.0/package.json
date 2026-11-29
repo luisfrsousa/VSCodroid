@@ -1,0 +1,41 @@
+{
+  "name": "vscodroid-git-accounts",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "1.0.0",
+  "publisher": "vscodroid",
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "SCM Providers"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionDependencies": [
+    "vscode.git"
+  ],
+  "main": "./extension.js",
+  "l10n": "./l10n",
+  "contributes": {
+    "commands": [
+      {
+        "command": "vscodroid.gitAccounts.signInGitHub",
+        "title": "%command.signInGitHub%"
+      },
+      {
+        "command": "vscodroid.gitAccounts.signInGitLab",
+        "title": "%command.signInGitLab%"
+      },
+      {
+        "command": "vscodroid.gitAccounts.cloneFromGitLab",
+        "title": "%command.cloneFromGitLab%"
+      },
+      {
+        "command": "vscodroid.gitAccounts.signOut",
+        "title": "%command.signOut%"
+      }
+    ]
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "displayName": "VSCodroid Учётные записи Git",
+  "description": "Вход в GitHub и GitLab, чтобы push, pull и клонирование работали без терминала",
+  "command.signInGitHub": "VSCodroid: Войти в GitHub",
+  "command.signInGitLab": "VSCodroid: Войти в GitLab",
+  "command.cloneFromGitLab": "VSCodroid: Клонировать из GitLab",
+  "command.signOut": "VSCodroid: Выйти из учётной записи Git"
+}

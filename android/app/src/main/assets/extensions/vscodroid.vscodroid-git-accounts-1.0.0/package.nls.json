@@ -1,0 +1,8 @@
+{
+  "displayName": "VSCodroid Git Accounts",
+  "description": "Sign in to GitHub and GitLab so push, pull and clone work without a terminal",
+  "command.signInGitHub": "VSCodroid: Sign in to GitHub",
+  "command.signInGitLab": "VSCodroid: Sign in to GitLab",
+  "command.cloneFromGitLab": "VSCodroid: Clone from GitLab",
+  "command.signOut": "VSCodroid: Sign out of a Git account"
+}
