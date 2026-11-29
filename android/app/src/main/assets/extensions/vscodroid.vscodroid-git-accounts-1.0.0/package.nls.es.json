@@ -5,5 +5,6 @@
   "command.signInGitLab": "VSCodroid: Iniciar sesión en GitLab",
   "command.cloneFromGitLab": "VSCodroid: Clonar desde GitLab",
   "command.signOut": "VSCodroid: Cerrar sesión de una cuenta de Git",
-  "command.chooseRepoFolder": "VSCodroid: Elegir dónde se guardan los repositorios"
+  "command.chooseRepoFolder": "VSCodroid: Elegir dónde se guardan los repositorios",
+  "command.setIdentity": "VSCodroid: Configurar nombre y correo de los commits"
 }

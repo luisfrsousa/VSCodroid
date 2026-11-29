@@ -5,5 +5,6 @@
   "command.signInGitLab": "VSCodroid: GitLab にサインイン",
   "command.cloneFromGitLab": "VSCodroid: GitLab からクローン",
   "command.signOut": "VSCodroid: Git アカウントからサインアウト",
-  "command.chooseRepoFolder": "VSCodroid: リポジトリの保存場所を選択"
+  "command.chooseRepoFolder": "VSCodroid: リポジトリの保存場所を選択",
+  "command.setIdentity": "VSCodroid: コミットの名前とメールアドレスを設定"
 }

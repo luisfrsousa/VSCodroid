@@ -5,5 +5,6 @@
   "command.signInGitLab": "VSCodroid: 登入 GitLab",
   "command.cloneFromGitLab": "VSCodroid: 從 GitLab 複製",
   "command.signOut": "VSCodroid: 登出 Git 帳戶",
-  "command.chooseRepoFolder": "VSCodroid: 選擇存放庫的儲存位置"
+  "command.chooseRepoFolder": "VSCodroid: 選擇存放庫的儲存位置",
+  "command.setIdentity": "VSCodroid: 設定提交的名稱和電子郵件"
 }

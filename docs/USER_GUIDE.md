@@ -783,7 +783,8 @@ For `https` remotes you can skip SSH keys and tokens typed at prompts. Open the 
 
 Push, pull, fetch and clone then use the account, from Source Control and from `git` in the
 integrated terminal alike. If Git has no commit name and email yet, signing in offers to set them from
-the account.
+the account, and opening a repository asks again. When the account keeps its email private (common on
+GitLab), you are asked to type them in. **VSCodroid: Set Commit Name and Email** changes them at any time.
 
 ### Configuring Git
 

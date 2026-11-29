@@ -39,6 +39,10 @@
       {
         "command": "vscodroid.gitAccounts.chooseRepoFolder",
         "title": "%command.chooseRepoFolder%"
+      },
+      {
+        "command": "vscodroid.gitAccounts.setIdentity",
+        "title": "%command.setIdentity%"
       }
     ]
   }

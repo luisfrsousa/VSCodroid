@@ -36,5 +36,13 @@
   "Could not create {0}: {1}": "{0} を作成できませんでした: {1}",
   "New clones will be saved in {0}.": "新しいクローンは {0} に保存されます。",
   "Choose folder": "フォルダーを選択",
-  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "クローンしたリポジトリをどこに置きますか? スマートフォンやタブレットのストレージ、または SD カード上のフォルダーを選んでください。"
+  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "クローンしたリポジトリをどこに置きますか? スマートフォンやタブレットのストレージ、または SD カード上のフォルダーを選んでください。",
+  "Name for your commits": "コミットの名前",
+  "Enter a name": "名前を入力してください",
+  "Email for your commits": "コミットのメールアドレス",
+  "Enter an email address": "メールアドレスを入力してください",
+  "Commits will now be signed as {0} <{1}>.": "今後のコミットは {0} <{1}> として署名されます。",
+  "Set Name and Email": "名前とメールアドレスを設定",
+  "Git needs a name and email before you can commit. They are saved in every commit you push.": "コミットするには Git に名前とメールアドレスが必要です。これらはプッシュするすべてのコミットに保存されます。",
+  "Use Something Else": "別のものを使用"
 }

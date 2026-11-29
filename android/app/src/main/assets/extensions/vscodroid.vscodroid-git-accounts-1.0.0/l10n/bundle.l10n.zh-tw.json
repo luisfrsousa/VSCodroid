@@ -36,5 +36,13 @@
   "Could not create {0}: {1}": "無法建立 {0}: {1}",
   "New clones will be saved in {0}.": "新的複製將儲存在 {0}。",
   "Choose folder": "選擇資料夾",
-  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "複製的存放庫要放在哪裡? 請在手機或平板儲存空間或 SD 卡上選擇一個資料夾。"
+  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "複製的存放庫要放在哪裡? 請在手機或平板儲存空間或 SD 卡上選擇一個資料夾。",
+  "Name for your commits": "提交使用的名稱",
+  "Enter a name": "請輸入名稱",
+  "Email for your commits": "提交使用的電子郵件",
+  "Enter an email address": "請輸入電子郵件地址",
+  "Commits will now be signed as {0} <{1}>.": "今後的提交將署名為 {0} <{1}>。",
+  "Set Name and Email": "設定名稱和電子郵件",
+  "Git needs a name and email before you can commit. They are saved in every commit you push.": "提交前 Git 需要名稱和電子郵件。它們會儲存在你推送的每個提交中。",
+  "Use Something Else": "使用其他"
 }

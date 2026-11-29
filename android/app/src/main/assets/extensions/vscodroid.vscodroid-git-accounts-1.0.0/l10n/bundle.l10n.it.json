@@ -36,5 +36,13 @@
   "Could not create {0}: {1}": "Impossibile creare {0}: {1}",
   "New clones will be saved in {0}.": "I nuovi cloni verranno salvati in {0}.",
   "Choose folder": "Scegli cartella",
-  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "Dove vuoi mettere i repository clonati? Scegli una cartella nella memoria del telefono o tablet, o su una scheda SD."
+  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "Dove vuoi mettere i repository clonati? Scegli una cartella nella memoria del telefono o tablet, o su una scheda SD.",
+  "Name for your commits": "Nome per i tuoi commit",
+  "Enter a name": "Inserisci un nome",
+  "Email for your commits": "Email per i tuoi commit",
+  "Enter an email address": "Inserisci un indirizzo email",
+  "Commits will now be signed as {0} <{1}>.": "I commit saranno ora firmati come {0} <{1}>.",
+  "Set Name and Email": "Imposta nome ed email",
+  "Git needs a name and email before you can commit. They are saved in every commit you push.": "Git ha bisogno di un nome e di un'email prima che tu possa fare commit. Vengono salvati in ogni commit che invii.",
+  "Use Something Else": "Usa altro"
 }

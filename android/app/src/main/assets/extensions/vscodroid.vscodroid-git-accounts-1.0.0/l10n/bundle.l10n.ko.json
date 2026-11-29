@@ -36,5 +36,13 @@
   "Could not create {0}: {1}": "{0}을(를) 만들 수 없습니다: {1}",
   "New clones will be saved in {0}.": "새 클론은 {0}에 저장됩니다.",
   "Choose folder": "폴더 선택",
-  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "클론한 리포지토리를 어디에 둘까요? 휴대폰이나 태블릿 저장소 또는 SD 카드의 폴더를 선택하세요."
+  "Where should cloned repositories go? Pick a folder on your phone or tablet storage, or on an SD card.": "클론한 리포지토리를 어디에 둘까요? 휴대폰이나 태블릿 저장소 또는 SD 카드의 폴더를 선택하세요.",
+  "Name for your commits": "커밋에 사용할 이름",
+  "Enter a name": "이름을 입력하세요",
+  "Email for your commits": "커밋에 사용할 이메일",
+  "Enter an email address": "이메일 주소를 입력하세요",
+  "Commits will now be signed as {0} <{1}>.": "이제 커밋이 {0} <{1}>(으)로 서명됩니다.",
+  "Set Name and Email": "이름 및 이메일 설정",
+  "Git needs a name and email before you can commit. They are saved in every commit you push.": "커밋하려면 Git에 이름과 이메일이 필요합니다. 푸시하는 모든 커밋에 저장됩니다.",
+  "Use Something Else": "다른 값 사용"
 }

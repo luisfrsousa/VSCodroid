@@ -127,28 +127,147 @@ function runGit(api, args) {
     });
 }
 
+/** The global commit name and email, each null when git has none. */
+async function currentIdentity(api) {
+    return {
+        name: await runGit(api, ['config', '--global', 'user.name']),
+        email: await runGit(api, ['config', '--global', 'user.email']),
+    };
+}
+
+/**
+ * Asks for the commit name and email, starting from what git or the account
+ * already has. Every commit carries both, and git refuses to commit without
+ * them, so this is the one way out that never depends on what a host shares.
+ */
+async function setIdentity(suggested) {
+    const api = await getGitApi();
+    if (!api) return;
+    const current = await currentIdentity(api);
+    const hint = suggested || {};
+    const name = await vscode.window.showInputBox({
+        title: vscode.l10n.t('Name for your commits'),
+        value: current.name || hint.name || '',
+        ignoreFocusOut: true,
+        validateInput: (v) => (v.trim() ? undefined : vscode.l10n.t('Enter a name')),
+    });
+    if (name === undefined) return;
+    const email = await vscode.window.showInputBox({
+        title: vscode.l10n.t('Email for your commits'),
+        value: current.email || hint.email || '',
+        ignoreFocusOut: true,
+        validateInput: (v) => (/^[^\s@]+@[^\s@]+$/.test(v.trim()) ? undefined : vscode.l10n.t('Enter an email address')),
+    });
+    if (email === undefined) return;
+    await runGit(api, ['config', '--global', 'user.name', name.trim()]);
+    await runGit(api, ['config', '--global', 'user.email', email.trim()]);
+    vscode.window.showInformationMessage(vscode.l10n.t('Commits will now be signed as {0} <{1}>.', name.trim(), email.trim()));
+}
+
 /**
  * Offers to set the global commit name and email from the account just signed
  * in, but only when git has none. A commit refused with "Please tell me who you
  * are" is the next wall a phone user hits after the password one, and the
- * account already knows the answer. An identity someone set themselves is
- * never touched.
+ * account usually knows the answer. When it does not share an email (GitLab
+ * often keeps it private), the name and email are asked for instead of the
+ * offer quietly not appearing. An identity someone set themselves is never
+ * touched.
  */
 async function offerIdentity(name, email) {
-    if (!name || !email) return;
     const api = await getGitApi();
     if (!api) return;
-    const currentName = await runGit(api, ['config', '--global', 'user.name']);
-    const currentEmail = await runGit(api, ['config', '--global', 'user.email']);
-    if (currentName && currentEmail) return;
+    const current = await currentIdentity(api);
+    if (current.name && current.email) return;
+    if (!name || !email) {
+        const set = vscode.l10n.t('Set Name and Email');
+        const answer = await vscode.window.showWarningMessage(
+            vscode.l10n.t('Git needs a name and email before you can commit. They are saved in every commit you push.'),
+            set,
+        );
+        if (answer === set) await setIdentity({ name, email });
+        return;
+    }
     const use = vscode.l10n.t('Use for commits');
+    const other = vscode.l10n.t('Use Something Else');
     const answer = await vscode.window.showInformationMessage(
         vscode.l10n.t('Git has no name and email for your commits yet. Use {0} <{1}>?', name, email),
         use,
+        other,
     );
-    if (answer !== use) return;
-    await runGit(api, ['config', '--global', 'user.name', name]);
-    await runGit(api, ['config', '--global', 'user.email', email]);
+    if (answer === use) {
+        await runGit(api, ['config', '--global', 'user.name', name]);
+        await runGit(api, ['config', '--global', 'user.email', email]);
+    } else if (answer === other) {
+        await setIdentity({ name, email });
+    }
+}
+
+/** GitHub's name and email for commits; the private no-reply address when none is shared. */
+async function githubIdentity(session) {
+    const headers = { Authorization: `Bearer ${session.accessToken}`, 'User-Agent': 'VSCodroid' };
+    const user = await fetchJson('https://api.github.com/user', headers);
+    let email = user.email;
+    if (!email) {
+        try {
+            const emails = await fetchJson('https://api.github.com/user/emails', headers);
+            const primary = emails.find((e) => e.primary) || emails[0];
+            email = primary && primary.email;
+        } catch {
+            // A session made for another extension may lack the user:email scope.
+        }
+    }
+    if (!email && user.id && user.login) email = `${user.id}+${user.login}@users.noreply.github.com`;
+    return { name: user.name || user.login, email };
+}
+
+/**
+ * GitLab's name and email for commits. A token often sees no email at all,
+ * so gitlab.com falls back to the private commit address GitLab itself
+ * offers; a self-hosted instance may not accept that one, so it is left out.
+ */
+function gitlabIdentity(host, user) {
+    let email = user.commit_email || user.public_email || user.email;
+    if (!email && host === 'gitlab.com' && user.id && user.username) {
+        email = `${user.id}-${user.username}@users.noreply.gitlab.com`;
+    }
+    return { name: user.name || user.username, email };
+}
+
+let identityChecked = false;
+
+/**
+ * Once per session, when a repository opens and git has no commit identity,
+ * offers one from whichever account is signed in, or asks for it. This covers
+ * the sign-ins that never ran a command here: the clone prompt, another
+ * extension's GitHub login, or an offer dismissed earlier.
+ */
+async function checkIdentity() {
+    if (identityChecked) return;
+    const api = await getGitApi();
+    if (!api) return;
+    const current = await currentIdentity(api);
+    if (current.name && current.email) return;
+    identityChecked = true;
+    let found = {};
+    for (const host of gitlabHosts()) {
+        const token = await context.secrets.get(gitlabSecretKey(host));
+        if (!token) continue;
+        try {
+            found = gitlabIdentity(host, await gitlabApi(host, token, '/user'));
+            if (found.email) break;
+        } catch {
+            // An expired token just means no suggestion from that host.
+        }
+    }
+    if (!found.email) {
+        try {
+            const session = await githubSession(false);
+            if (session) found = await githubIdentity(session);
+        } catch {
+            // No silent GitHub session: ask instead.
+        }
+    }
+    await offerIdentity(found.name, found.email);
 }
 
 // -- where repositories go ------------------------------------------------
@@ -414,15 +533,8 @@ async function signInGitHub() {
         vscode.l10n.t('Signed in to GitHub as {0}. Push, pull and clone over HTTPS now use this account.', session.account.label),
     );
     try {
-        const headers = { Authorization: `Bearer ${session.accessToken}`, 'User-Agent': 'VSCodroid' };
-        const user = await fetchJson('https://api.github.com/user', headers);
-        let email = user.email;
-        if (!email) {
-            const emails = await fetchJson('https://api.github.com/user/emails', headers);
-            const primary = emails.find((e) => e.primary) || emails[0];
-            email = primary && primary.email;
-        }
-        await offerIdentity(user.name || user.login, email);
+        const identity = await githubIdentity(session);
+        await offerIdentity(identity.name, identity.email);
     } catch {
         // The identity is an offer, not part of signing in.
     }
@@ -479,7 +591,8 @@ async function signInGitLab() {
     vscode.window.showInformationMessage(
         vscode.l10n.t('Signed in to {0} as {1}. Push, pull and clone over HTTPS now use this account.', host, user.username),
     );
-    await offerIdentity(user.name || user.username, user.commit_email || user.public_email || user.email);
+    const identity = gitlabIdentity(host, user);
+    await offerIdentity(identity.name, identity.email);
     await ensureRepoFolder();
 }
 
@@ -556,6 +669,7 @@ async function activate(extensionContext) {
         vscode.commands.registerCommand('vscodroid.gitAccounts.cloneFromGitLab', cloneFromGitLab),
         vscode.commands.registerCommand('vscodroid.gitAccounts.signOut', signOut),
         vscode.commands.registerCommand('vscodroid.gitAccounts.chooseRepoFolder', chooseRepoFolder),
+        vscode.commands.registerCommand('vscodroid.gitAccounts.setIdentity', () => setIdentity()),
         // Asked by the SAF bridge, which runs in the page and cannot look at the
         // filesystem, before it warns that shared storage hides files.
         vscode.commands.registerCommand('vscodroid.gitAccounts.hasAllFilesAccess', hasAllFilesAccess),
@@ -563,7 +677,10 @@ async function activate(extensionContext) {
     verifyPendingTrust().catch(() => undefined);
     askRepoFolderOnce().catch(() => undefined);
     const api = await getGitApi().catch(() => undefined);
-    if (api) context.subscriptions.push(api.registerCredentialsProvider(credentialsProvider));
+    if (!api) return;
+    context.subscriptions.push(api.registerCredentialsProvider(credentialsProvider));
+    context.subscriptions.push(api.onDidOpenRepository(() => checkIdentity().catch(() => undefined)));
+    if (api.repositories.length > 0) checkIdentity().catch(() => undefined);
 }
 
 function deactivate() {}
