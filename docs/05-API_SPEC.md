@@ -212,11 +212,11 @@ workbench page, so anything running in that page's own realm can call them direc
 extension cannot: it runs in the web extension host, which does not see objects added by
 `addJavascriptInterface`. Extensions reach the bridge over the BroadcastChannel relay
 that `MainActivity.injectBridgeRelay` opens, and that relay dispatches a hand-written
-list of **17** command names. Grep `d.cmd ===` in `MainActivity.kt` for the current set:
+list of **19** command names. Grep `d.cmd ===` in `MainActivity.kt` for the current set:
 
-> `clearCaches`, `generateBugReport`, `generateSshKey`, `getRecentFolders`,
-> `getSshPublicKey`, `getStorageBreakdown`, `getUiScale`, `listSafMirrors`,
-> `listSshKeys`, `openExternalUrl`, `openFolderPicker`, `openRecentFolder`,
+> `clearCaches`, `generateBugReport`, `generateSshKey`, `getPhantomProcessRestriction`,
+> `getRecentFolders`, `getSshPublicKey`, `getStorageBreakdown`, `getUiScale`, `listSafMirrors`,
+> `listSshKeys`, `openDeveloperOptions`, `openExternalUrl`, `openFolderPicker`, `openRecentFolder`,
 > `openToolchainSettings`, `reclaimSafMirror`, `setUiScale`, `showAboutDialog`,
 > `toggleExtraKeyRow`
 
@@ -766,6 +766,20 @@ fun openToolchainSettings(authToken: String)
 // "VSCodroid: Manage Toolchains". The launcher long-press shortcut that
 // SplashActivity.publishToolchainShortcut publishes is the other route.
 // ToolchainActivity is still not exported, so those two are all of them.
+
+@JavascriptInterface
+fun getPhantomProcessRestriction(authToken: String): String
+// {"state":"on"|"off"|"unknown","sdk":N}. Reads the phantom process feature flag
+// from Settings.Global and from its persist.sys.fflag.override property; "off" when
+// either says false, "unknown" when neither can be read. "off" below Android 12.
+// Relay command `getPhantomProcessRestriction`; the saf-bridge extension exposes it
+// as `vscodroid.phantomRestrictionState` for the process monitor (this fork).
+
+@JavascriptInterface
+fun openDeveloperOptions(authToken: String): String
+// Opens Developer options, or About phone while they are locked. Answers
+// "developer", "about" or "". Relay command `openDeveloperOptions`, exposed by the
+// saf-bridge extension as `vscodroid.openDeveloperOptions` (this fork).
 ```
 
 #### About

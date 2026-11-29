@@ -2,7 +2,7 @@
   "name": "vscodroid-process-monitor",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.4.7",
+  "version": "1.4.8",
   "publisher": "vscodroid",
   "engines": {
     "vscode": "^1.96.0"
@@ -20,6 +20,10 @@
       {
         "command": "vscodroid.showProcesses",
         "title": "%command.showProcesses%"
+      },
+      {
+        "command": "vscodroid.removePhantomLimit",
+        "title": "%command.removePhantomLimit%"
       }
     ],
     "configuration": {
@@ -41,6 +45,11 @@
           "default": false,
           "scope": "machine",
           "markdownDescription": "%config.antigravity.runEngine%"
+        },
+        "vscodroid.processMonitor.limitWarnings": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "%config.processMonitor.limitWarnings%"
         }
       }
     }

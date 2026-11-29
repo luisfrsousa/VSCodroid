@@ -101,6 +101,160 @@ function offerAntigravityEngine() {
     });
 }
 
+// -- Android's own limit, and the steps to remove it -----------------------
+//
+// The warnings below are about Android's phantom process restriction, and
+// past Android 14 the user can switch that restriction off in Developer
+// options, after which the count no longer matters. The warnings did not know
+// that: they fired on the count alone, so someone who had already turned the
+// restriction off kept being told Android might kill their processes. The
+// state is asked of the SAF bridge, which reaches Android; this extension runs
+// beside the server and cannot. A device that hides the setting answers
+// "unknown", so the user can also say they turned it off, which is kept as the
+// `vscodroid.processMonitor.limitWarnings` setting and can be undone there.
+
+/** How often the restriction state is asked again, in case it changed in Settings. */
+const RESTRICTION_REFRESH_MS = 5 * 60 * 1000;
+const ADB_COMMANDS = [
+    'adb shell settings put global settings_enable_monitor_phantom_procs false',
+    'adb shell "/system/bin/device_config set_sync_disabled_for_tests persistent; /system/bin/device_config put activity_manager max_phantom_processes 2147483647"',
+].join('\n');
+
+/** `{ state: 'on' | 'off' | 'unknown', sdk }`, the last answer from Android. */
+let restriction = { state: 'unknown', sdk: 0 };
+
+async function bridgeCommand(id, fallback) {
+    try {
+        // The SAF bridge activates in the page, possibly after this does, so it
+        // is given a few seconds to register before the answer counts as missing.
+        for (let attempt = 0; ; attempt++) {
+            if ((await vscode.commands.getCommands(true)).includes(id)) break;
+            if (attempt === 5) return fallback;
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+        const answer = await vscode.commands.executeCommand(id);
+        return answer === undefined ? fallback : answer;
+    } catch {
+        return fallback;
+    }
+}
+
+async function refreshRestriction() {
+    const answer = await bridgeCommand('vscodroid.phantomRestrictionState', null);
+    if (answer && typeof answer.state === 'string') restriction = answer;
+    return restriction;
+}
+
+function limitWarningsOn() {
+    return vscode.workspace.getConfiguration('vscodroid.processMonitor').get('limitWarnings', true) !== false;
+}
+
+async function setLimitWarnings(on) {
+    await vscode.workspace.getConfiguration('vscodroid.processMonitor')
+        .update('limitWarnings', on, vscode.ConfigurationTarget.Global);
+}
+
+/** Whether a phantom process warning should be shown at all. */
+function shouldWarn() {
+    return restriction.state !== 'off' && limitWarningsOn();
+}
+
+/**
+ * Shows a phantom process warning with the ways out of it, and runs the one
+ * picked. `show` is showWarningMessage or showErrorMessage.
+ */
+function warnAboutLimit(show, message) {
+    const showDetails = vscode.l10n.t('Show Details');
+    const removeLimit = vscode.l10n.t('Remove the Limit');
+    const alreadyOff = vscode.l10n.t('I Already Turned It Off');
+    show(message, removeLimit, alreadyOff, showDetails).then((choice) => {
+        if (choice === showDetails) showProcessTree();
+        else if (choice === removeLimit) runLimitGuide();
+        else if (choice === alreadyOff) confirmLimitOff(true);
+    });
+}
+
+/**
+ * Ends the steps, or answers "I already turned it off": asks Android again,
+ * and stops the warnings unless Android says plainly that the limit is on.
+ */
+async function confirmLimitOff(userSaysOff) {
+    const { state } = await refreshRestriction();
+    if (state === 'on') {
+        const tryAgain = vscode.l10n.t('Show Me the Steps');
+        const keepOff = vscode.l10n.t('Stop Warning Anyway');
+        const choice = await vscode.window.showWarningMessage(
+            vscode.l10n.t('Android still reports the limit as on, so it may still end VSCodroid\'s processes.'),
+            { modal: true, detail: vscode.l10n.t('The switch is Disable child process restrictions, in Developer options. Some devices only apply it after a restart.') },
+            tryAgain, keepOff,
+        );
+        if (choice === tryAgain) return runLimitGuide();
+        if (choice !== keepOff) return undefined;
+    }
+    await setLimitWarnings(false);
+    const limitIsOff = state === 'off';
+    const confirmation = limitIsOff
+        ? vscode.l10n.t('Android no longer limits VSCodroid\'s processes, so these warnings are off. The count stays in the status bar.')
+        : userSaysOff
+            ? vscode.l10n.t('Warnings are off. This device does not let apps read the setting, so VSCodroid takes your word for it. Turn them back on with the setting vscodroid.processMonitor.limitWarnings.')
+            : vscode.l10n.t('Warnings are off. Turn them back on with the setting vscodroid.processMonitor.limitWarnings.');
+    vscode.window.showInformationMessage(confirmation);
+    return undefined;
+}
+
+/**
+ * The steps to remove the limit, one dialog at a time, opening each Android
+ * screen for the user. Android 14 and later have a switch on the device;
+ * Android 12 and 13 only take the adb commands from a computer.
+ */
+async function runLimitGuide() {
+    const { sdk } = await refreshRestriction();
+    if (sdk && sdk < 34) {
+        const copy = vscode.l10n.t('Copy the Commands');
+        const choice = await vscode.window.showInformationMessage(
+            vscode.l10n.t('This version of Android has no switch for the limit on the device.'),
+            { modal: true, detail: vscode.l10n.t('Connect the device to a computer with adb and USB debugging on, then run these two commands:\n\n{0}', ADB_COMMANDS) },
+            copy,
+        );
+        if (choice !== copy) return;
+        await vscode.env.clipboard.writeText(ADB_COMMANDS);
+        const ran = vscode.l10n.t('I Ran Them');
+        if ((await vscode.window.showInformationMessage(vscode.l10n.t('Commands copied. Come back here after running them.'), ran)) === ran) {
+            await confirmLimitOff(false);
+        }
+        return;
+    }
+
+    const next = vscode.l10n.t('Open Settings');
+    if ((await vscode.window.showInformationMessage(
+        vscode.l10n.t('Step 1 of 2: open Developer options'),
+        { modal: true, detail: vscode.l10n.t('VSCodroid opens Developer options for you. If they are not unlocked yet, About phone opens instead, and the next step says what to tap there.') },
+        next,
+    )) !== next) return;
+
+    let opened = await bridgeCommand('vscodroid.openDeveloperOptions', '');
+    if (opened === 'about') {
+        const unlocked = vscode.l10n.t('Done, Open Developer Options');
+        if ((await vscode.window.showInformationMessage(
+            vscode.l10n.t('Unlock Developer options'),
+            { modal: true, detail: vscode.l10n.t('In About phone (on Samsung: About tablet > Software information), tap Build number seven times until Android says you are a developer. Then come back here.') },
+            unlocked,
+        )) !== unlocked) return;
+        opened = await bridgeCommand('vscodroid.openDeveloperOptions', '');
+    }
+    if (opened !== 'developer') {
+        vscode.window.showErrorMessage(vscode.l10n.t('VSCodroid could not open Developer options. Open Android Settings and search for Developer options.'));
+    }
+
+    const done = vscode.l10n.t('I Turned It On');
+    if ((await vscode.window.showInformationMessage(
+        vscode.l10n.t('Step 2 of 2: turn on Disable child process restrictions'),
+        { modal: true, detail: vscode.l10n.t('In Developer options, scroll down to the Apps section, turn on Disable child process restrictions, then come back here.') },
+        done,
+    )) !== done) return;
+    await confirmLimitOff(false);
+}
+
 let statusBarItem;
 let outputChannel;
 let pollTimer;
@@ -132,6 +286,11 @@ function activate(context) {
     const showCmd = vscode.commands.registerCommand('vscodroid.showProcesses', () => {
         showProcessTree();
     });
+    const guideCmd = vscode.commands.registerCommand('vscodroid.removePhantomLimit', runLimitGuide);
+    refreshRestriction();
+    const restrictionTimer = setInterval(refreshRestriction, RESTRICTION_REFRESH_MS);
+    // Never the reason the host stays up.
+    if (restrictionTimer.unref) restrictionTimer.unref();
 
     // Now, and again when the set of extensions changes: the person may install Antigravity later.
     globalState = context.globalState;
@@ -189,8 +348,8 @@ function activate(context) {
     poll();
     pollTimer = setInterval(poll, POLL_INTERVAL_MS);
 
-    context.subscriptions.push(statusBarItem, outputChannel, showCmd, {
-        dispose: () => { clearInterval(pollTimer); }
+    context.subscriptions.push(statusBarItem, outputChannel, showCmd, guideCmd, {
+        dispose: () => { clearInterval(pollTimer); clearInterval(restrictionTimer); }
     });
 }
 
@@ -210,7 +369,9 @@ function updateStatusBar(snapshot) {
     const soft = budget.soft || 8;
     const error = budget.error || 14;
     const idle = budget.idle || 5;
-    if (total >= error) {
+    if (restriction.state === 'off') {
+        statusBarItem.backgroundColor = undefined;
+    } else if (total >= error) {
         statusBarItem.backgroundColor = new vscode.ThemeColor(
             'statusBarItem.errorBackground'
         );
@@ -256,7 +417,10 @@ function updateStatusBar(snapshot) {
     } catch { /* ignore */ }
 
     const header = vscode.l10n.t('Phantom processes: {0}', total);
-    statusBarItem.tooltip = `${header}\n${parts.join(', ')}${storageInfo}`;
+    const limitLine = restriction.state === 'off'
+        ? `\n${vscode.l10n.t('Android\'s limit is off on this device.')}`
+        : '';
+    statusBarItem.tooltip = `${header}${limitLine}\n${parts.join(', ')}${storageInfo}`;
 
     // Tiered warnings.
     //
@@ -292,25 +456,23 @@ function updateStatusBar(snapshot) {
         // of 3, 20, 20, 20: nothing, the error, the warning, nothing.
         criticalShownAtThreshold = true;
         warningShownAtThreshold = true;
-        const showDetails = vscode.l10n.t('Show Details');
-        vscode.window.showErrorMessage(
-            vscode.l10n.t('Too many phantom processes; Android may start killing them. The live count is in the status bar.'),
-            showDetails
-        ).then((choice) => {
-            if (choice === showDetails) showProcessTree();
-        });
+        if (shouldWarn()) {
+            warnAboutLimit(
+                vscode.window.showErrorMessage,
+                vscode.l10n.t('Too many phantom processes; Android may start killing them. The live count is in the status bar.')
+            );
+        }
     } else if (total >= soft && !warningShownAtThreshold) {
         warningShownAtThreshold = true;
         // Not "the target of N". The number it named was the idle baseline, what the app
         // costs with nothing open, and said at the soft budget it read as a goal the user
         // had missed by opening a file. The sentence is the condition, as the error's is.
-        const showDetails = vscode.l10n.t('Show Details');
-        vscode.window.showWarningMessage(
-            vscode.l10n.t('Phantom processes are adding up; Android may start ending them. The live count is in the status bar.'),
-            showDetails
-        ).then((choice) => {
-            if (choice === showDetails) showProcessTree();
-        });
+        if (shouldWarn()) {
+            warnAboutLimit(
+                vscode.window.showWarningMessage,
+                vscode.l10n.t('Phantom processes are adding up; Android may start ending them. The live count is in the status bar.')
+            );
+        }
     } else if (total < soft) {
         // Re-arming, and each latch comes back at the tier below the one that
         // set it. This asked for `total < idle`, one BELOW the idle baseline,

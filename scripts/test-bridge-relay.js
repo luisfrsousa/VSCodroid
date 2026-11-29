@@ -245,6 +245,8 @@ const AndroidBridge = {
     openRecentFolder(token, uriString) { inlineCalls.push(['openRecentFolder', token, uriString]); },
     openToolchainSettings(token) { inlineCalls.push(['openToolchainSettings', token]); },
     showAboutDialog(token) { inlineCalls.push(['showAboutDialog', token]); },
+    getPhantomProcessRestriction(token) { inlineCalls.push(['getPhantomProcessRestriction', token]); return '{"state":"off","sdk":34}'; },
+    openDeveloperOptions(token) { inlineCalls.push(['openDeveloperOptions', token]); return 'developer'; },
     generateSshKey(token, comment) { inlineCalls.push(['generateSshKey', token, comment]); return sshKeyAnswer; },
     getSshPublicKey(token) { inlineCalls.push(['getSshPublicKey', token]); return publicKeyAnswer; },
 };
@@ -1391,6 +1393,8 @@ async function main() {
         ['vscodroid.openFolderFromDevice', 'openFolderPicker'],
         ['vscodroid.manageToolchains', 'openToolchainSettings'],
         ['vscodroid.about', 'showAboutDialog'],
+        ['vscodroid.phantomRestrictionState', 'getPhantomProcessRestriction'],
+        ['vscodroid.openDeveloperOptions', 'openDeveloperOptions'],
     ]) {
         assert.deepStrictEqual(
             await runInline(id), { calls: [[method, 'test-token']], info: [], error: [], warnings: [] },

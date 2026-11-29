@@ -1646,6 +1646,17 @@ is restarted by its extension within a second. If you hit the limit (other apps
 compete for the same 32 slots), close unused terminals and disable the extensions
 whose language servers **VSCodroid: Show Process Tree** marks idle.
 
+**Removing the limit (this build).** Android 14 and later let you switch the limit off:
+Developer options > **Disable child process restrictions**. The phantom process warning offers
+**Remove the Limit**, which walks you through it and opens each Android screen for you (About
+phone first, if Developer options is still locked), and **VSCodroid: Remove the Phantom Process
+Limit** starts the same steps from the Command Palette. On Android 12 and 13 there is no switch
+on the device, so the steps give you two `adb` commands to run from a computer instead.
+
+When Android reports the limit as off, the warnings stop and the status bar count stays neutral.
+Some devices do not let apps read that setting; **I Already Turned It Off** then stops the
+warnings anyway. Turn them back on with the `vscodroid.processMonitor.limitWarnings` setting.
+
 ### Memory Usage
 
 How much memory VSCodroid uses depends mostly on what you open: each terminal and each language server is a process of its own. On devices with 4 GB or less, you may experience occasional restarts under memory pressure. Tips:

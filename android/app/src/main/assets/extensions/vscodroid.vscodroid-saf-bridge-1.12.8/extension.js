@@ -553,6 +553,34 @@ function activate(context) {
         }
     );
 
+    // -- Phantom process restriction --
+
+    // Asked by the process monitor, which runs beside the server and has no
+    // way to reach Android: whether the restriction is on, and a way to the
+    // screen that turns it off. Neither shows anything itself; the monitor owns
+    // the warning and the steps. A failure answers "unknown" and "", which the
+    // monitor treats as "could not tell" and "could not open".
+    const phantomStateCmd = vscode.commands.registerCommand(
+        'vscodroid.phantomRestrictionState',
+        async () => {
+            try {
+                return JSON.parse(await sendBridgeCommand('getPhantomProcessRestriction'));
+            } catch (_) {
+                return { state: 'unknown', sdk: 0 };
+            }
+        }
+    );
+    const developerOptionsCmd = vscode.commands.registerCommand(
+        'vscodroid.openDeveloperOptions',
+        async () => {
+            try {
+                return String(await sendBridgeCommand('openDeveloperOptions'));
+            } catch (_) {
+                return '';
+            }
+        }
+    );
+
     // -- Toolchains --
 
     // The Toolchains screen had one way in: the launcher shortcut SplashActivity
@@ -1053,6 +1081,8 @@ function activate(context) {
         manageDeviceFoldersCmd,
         clearCachesCmd,
         toolchainsCmd,
+        phantomStateCmd,
+        developerOptionsCmd,
         toggleKeyRowCmd,
         uiScaleCmd,
         aboutCmd,

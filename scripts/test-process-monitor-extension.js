@@ -185,11 +185,12 @@ function snapshot(total, terminals, langservers, budget = { idle: 5, soft: 8, er
         `the warning calls the idle baseline a target: ${quiet[0].message}`,
     );
 
-    // One button, and it opens the details view. The other one signalled the
-    // idle rows, and measured on device the servers were back under new pids
+    // No button that signals a process: the ways out are Android's own switch
+    // (the guide, or saying it is already off) and the details view. One
+    // signalled the idle rows, and measured on device the servers were back under new pids
     // within a second, so the button promised a slot it never freed.
     assert.deepStrictEqual(
-        quiet[0].items, ['Show Details'],
+        quiet[0].items, ['Remove the Limit', 'I Already Turned It Off', 'Show Details'],
         `the warning offers ${JSON.stringify(quiet[0].items)}; a button that signals a ` +
             'language server frees nothing, because its extension restarts it',
     );
@@ -212,7 +213,7 @@ function snapshot(total, terminals, langservers, budget = { idle: 5, soft: 8, er
             `  at 20 processes: ${twenty[0].message}`,
     );
     assert.deepStrictEqual(
-        twenty[0].items, ['Show Details'],
+        twenty[0].items, ['Remove the Limit', 'I Already Turned It Off', 'Show Details'],
         `the error offers ${JSON.stringify(twenty[0].items)}; a button that signals a ` +
             'language server frees nothing, because its extension restarts it',
     );
@@ -782,7 +783,7 @@ function snapshot(total, terminals, langservers, budget = { idle: 5, soft: 8, er
     for (const [total, level] of [[10, 'warning'], [20, 'error']]) {
         const raised = notificationFor(snapAt(total));
         assert.deepStrictEqual(
-            raised.map((n) => [n.level, n.items]), [[level, ['Show Details']]],
+            raised.map((n) => [n.level, n.items]), [[level, ['Remove the Limit', 'I Already Turned It Off', 'Show Details']]],
             `with an agent host running at ${total} the notification offers ${JSON.stringify(raised)}`,
         );
     }
@@ -1029,7 +1030,7 @@ async function antigravityOffer({ installed, runEngine, answer, installLater = f
                 shown[0].message,
                 jaBundle['Phantom processes are adding up; Android may start ending them. The live count is in the status bar.'],
             );
-            assert.deepStrictEqual(shown[0].items, [jaBundle['Show Details']]);
+            assert.deepStrictEqual(shown[0].items, [jaBundle['Remove the Limit'], jaBundle['I Already Turned It Off'], jaBundle['Show Details']]);
             const treeText = printed.join('\n');
             assert.ok(
                 treeText.includes(jaBundle['Total phantom processes: {0}'].replace('{0}', '10')) &&

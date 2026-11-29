@@ -78,6 +78,9 @@ private const val KEYGEN_STAGE_PREFIX = ".ssh-keygen-"
  */
 private const val PUBLIC_KEY_MAX_BYTES = 64 * 1024
 
+/** Android's feature flag for the phantom process restriction. */
+private const val PHANTOM_FLAG = "settings_enable_monitor_phantom_procs"
+
 // The app's umask drops the group and other bits again, as it did for ssh-keygen writing here directly.
 private val PUBLIC_KEY_MODE = PRIVATE_KEY_MODE + setOf(PosixFilePermission.GROUP_READ, PosixFilePermission.OTHERS_READ)
 
@@ -1250,6 +1253,78 @@ class AndroidBridge(
         if (!security.validateToken(authToken)) return
         Logger.i(tag, "Opening toolchain settings")
         showToolchainSettings()
+    }
+
+    // -- Phantom process restriction --
+
+    /**
+     * Whether Android's phantom process restriction is on, as far as an app can
+     * tell: `{"state":"on"|"off"|"unknown","sdk":N}`.
+     *
+     * Android 12 and later kill an app's child processes past a system-wide
+     * limit, and the process monitor warns as the count nears it. Since Android
+     * 14 Developer options has **Disable child process restrictions**, which
+     * writes the feature flag override property, and the documented adb route
+     * writes the same flag to Settings.Global; both are read here. A device that
+     * hides the property from apps answers "unknown", never "on", so a user who
+     * turned it off is not told otherwise. Before Android 12 there is no limit.
+     */
+    @JavascriptInterface
+    fun getPhantomProcessRestriction(authToken: String): String {
+        if (!security.validateToken(authToken)) return ""
+        val sdk = android.os.Build.VERSION.SDK_INT
+        if (sdk < android.os.Build.VERSION_CODES.S) return """{"state":"off","sdk":$sdk}"""
+        val values = listOfNotNull(
+            try {
+                android.provider.Settings.Global.getString(context.contentResolver, PHANTOM_FLAG)
+            } catch (_: Exception) {
+                null
+            },
+            try {
+                @Suppress("PrivateApi")
+                Class.forName("android.os.SystemProperties")
+                    .getMethod("get", String::class.java)
+                    .invoke(null, "persist.sys.fflag.override.$PHANTOM_FLAG") as? String
+            } catch (_: Exception) {
+                null
+            },
+        ).map { it.trim().lowercase() }
+        val state = when {
+            "false" in values -> "off"
+            "true" in values -> "on"
+            else -> "unknown"
+        }
+        return """{"state":"$state","sdk":$sdk}"""
+    }
+
+    /**
+     * Opens Developer options, or About phone when Developer options is not
+     * unlocked yet (tapping Build number there unlocks it). Answers which one
+     * opened: "developer", "about", or "" when neither could be.
+     */
+    @JavascriptInterface
+    fun openDeveloperOptions(authToken: String): String {
+        if (!security.validateToken(authToken)) return ""
+        val unlocked = try {
+            android.provider.Settings.Global.getInt(
+                context.contentResolver, android.provider.Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0
+            ) == 1
+        } catch (_: Exception) {
+            false
+        }
+        val tries = buildList {
+            if (unlocked) add(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS to "developer")
+            add(android.provider.Settings.ACTION_DEVICE_INFO_SETTINGS to "about")
+        }
+        for ((action, opened) in tries) {
+            try {
+                context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return opened
+            } catch (_: ActivityNotFoundException) {
+                // The next screen, if any.
+            }
+        }
+        return ""
     }
 
     /** The navigation on its own, so a non-bridge caller can reach it too. */
